@@ -755,8 +755,14 @@ export function isSabrositoSheetHeading(text: string) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
-  return /\bhoja\s+de\s+sabrosit/.test(normalized) ||
-    /\b5\s+sabrositos?\s+de\s+30\b/.test(normalized);
+  const compact = normalized.replace(/[^a-z0-9]/g, "");
+  // OCR often confuses O/0 and I/1 in the large scanned masthead. Recognize
+  // that title here so a Sabrosito page is not sent to the generic additional-
+  // game detector (which can hallucinate shapes such as "Más" from its cards).
+  const sabrositoWord = /sabr[o0]s[i1l]t/.test(compact);
+  const hojaWord = /h[o0]j[ae]/.test(compact);
+  return (hojaWord && sabrositoWord) ||
+    (/5/.test(compact) && sabrositoWord && /30/.test(compact));
 }
 
 export function isExplicitSpecialSheetHeading(text: string) {
@@ -765,8 +771,8 @@ export function isExplicitSpecialSheetHeading(text: string) {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
   const compact = normalized.replace(/[^a-z0-9]/g, "");
-  return /\bhoja\s+de\s+(?:adiciona(?:l|1)?|numeros?|sabrosit)/.test(normalized) ||
-    /hojade(?:adiciona(?:l|1)?|numeros?|sabrosit)/.test(compact) ||
+  return /\bhoja\s+de\s+(?:adiciona(?:l|1)?|numeros?)/.test(normalized) ||
+    /hojade(?:adiciona(?:l|1)?|numeros?)/.test(compact) ||
     /\bad[i1l][\s-]*\d\s*#?\d{4,}/.test(normalized);
 }
 
@@ -3357,6 +3363,10 @@ async function runOcrCanvas(
     canvas.width,
     canvas.height,
   );
+  let compactRectangles: CompactRectangle[] = [];
+  if (options.forceFullPageOcr) {
+    compactRectangles = detectCompactRectangles(pixels.data, canvas.width, canvas.height);
+  }
   let fullPageTokens: PositionedNumber[] = [];
   let pageWideCards: BingoCard[] = [];
   let sabrositoSheet = Boolean(options.sabrositoSheet);
@@ -3410,7 +3420,10 @@ async function runOcrCanvas(
           fileName,
           pageNumber,
         );
-        if (cards.length) return cards;
+        // Do not accept a one-ticket partial OCR result here: continue through
+        // the page geometry pass to recover all ten, while keeping the page
+        // classified as Sabrositos so generic shape OCR cannot mislabel them.
+        if (cards.length === 10) return cards;
       }
     }
     const pageResult = await worker.recognize(
@@ -3490,9 +3503,15 @@ async function runOcrCanvas(
         : [],
       pageSpecialCards,
     ), rectangles.length);
+    const sabrositoGeometryCandidate = shouldProbeSabrositoGeometryFallback({
+      explicitHeading: sabrositoSheet,
+      classicRectangleCount: rectangles.length,
+      compactRectangleCount: compactRectangles.length,
+    });
     if (
       hasCompletePageRead(pageWideCards, pageTokens.length) &&
-      rectangles.length >= 2
+      rectangles.length >= 2 &&
+      !sabrositoGeometryCandidate
     ) return removeSabrositoCardsFromClassicSheets(
       pageWideCards,
       rectangles.length,
@@ -3535,13 +3554,7 @@ async function runOcrCanvas(
   // dozens of extra OCR jobs before the page can advance. Special sheets are
   // forced by their explicit heading; otherwise we only probe compact regions
   // when the standard 5×5 detector did not recover a card.
-  let compactRectangles: CompactRectangle[] = [];
   if (options.forceFullPageOcr || standardCards.length === 0) {
-    compactRectangles = detectCompactRectangles(
-      pixels.data,
-      canvas.width,
-      canvas.height,
-    );
     // Run the frame detector once more on a high-contrast copy. Gray diagonal
     // watermarks can interrupt the original luminance image even though the
     // black Sabrosito borders remain clearly recoverable after binarization.
@@ -3582,11 +3595,12 @@ async function runOcrCanvas(
     // OCR each card-sized tile once. This page-geometry fallback handles
     // missing headings, split borders and watermark interruptions without
     // asking OCR to interpret the whole sheet as one 5×5 ticket.
-    const sabrositoCards = shouldProbeSabrositoGeometryFallback({
+    const sabrositoGeometryCandidate = shouldProbeSabrositoGeometryFallback({
       explicitHeading: sabrositoSheet,
       classicRectangleCount: rectangles.length,
       compactRectangleCount: compactRectangles.length,
-    })
+    });
+    const sabrositoCards = sabrositoGeometryCandidate
       ? await recognizeSabrositoCards(
           canvas,
           sabrositoFallbackRectangles(canvas.width, canvas.height),
@@ -3595,13 +3609,13 @@ async function runOcrCanvas(
           pageNumber,
         )
       : [];
-    const acceptedSabrositoCards = sabrositoSheet || sabrositoCards.length >= 8
+    const acceptedSabrositoCards = sabrositoSheet || sabrositoGeometryCandidate || sabrositoCards.length >= 8
       ? sabrositoCards
       : [];
     const specialRectangles = numberSheet
       ? numberPatternSheetRectangles(canvas.width, canvas.height)
       : additionalSheetRectangles(canvas.width, canvas.height, specialSheet);
-    const additionalCards = numberSheet
+    const additionalCards = numberSheet || sabrositoSheet || sabrositoGeometryCandidate
       ? []
       : await recognizeSpecialSheetRegions(
           canvas,
@@ -3611,7 +3625,7 @@ async function runOcrCanvas(
           pageNumber,
           0.03,
         );
-    const cellRecognizedCards = sabrositoSheet || (!numberSheet && additionalCards.length >= 6)
+    const cellRecognizedCards = sabrositoSheet || sabrositoGeometryCandidate || (!numberSheet && additionalCards.length >= 6)
       ? []
       : await recognizeSpecialCardsByCell(
           canvas,
@@ -3620,12 +3634,14 @@ async function runOcrCanvas(
           fileName,
           pageNumber,
         );
-    regionCards = removeSabrositoCardsFromClassicSheets(
-      removeMisclassifiedClassicCards(
-        mergeDetectedCards(regionCards, acceptedSabrositoCards, additionalCards, cellRecognizedCards),
-      ),
-      effectiveClassicGridCount(rectangles.length, compactRectangles.length),
-    );
+    regionCards = sabrositoGeometryCandidate
+      ? acceptedSabrositoCards
+      : removeSabrositoCardsFromClassicSheets(
+          removeMisclassifiedClassicCards(
+            mergeDetectedCards(regionCards, acceptedSabrositoCards, additionalCards, cellRecognizedCards),
+          ),
+          effectiveClassicGridCount(rectangles.length, compactRectangles.length),
+        );
   }
   // Region OCR is substantially faster than a second full-page OCR pass.
   // Only run the page-wide pass when a detected region was not recovered (or

@@ -159,6 +159,8 @@ test("no confunde la mención de Sabrosito del encabezado con una hoja especial"
 
 test("solo usa el fallback de Sabrositos cuando hay un encabezado explícito", () => {
   assert.equal(isSabrositoSheetHeading("HOJA DE SABROSITO · 5 SABROSITOS DE 30"), true);
+  assert.equal(isSabrositoSheetHeading("H0JA DE SABROSIT0 · 5 SABROSITOS DE 30"), true);
+  assert.equal(isExplicitSpecialSheetHeading("HOJA DE SABROSITO"), false);
   assert.equal(isSabrositoSheetHeading("Bingo tradicional · 2 H. SABROSITO"), false);
 });
 
