@@ -158,12 +158,14 @@ export function parseProMaxPackage(raw: string): ProMaxImportResult {
     const sourcePage = integer(item.sourcePage, integer(sheet.pageNumber, 0));
     const card: BingoCard = {
       id: text(item.id, `${number}-${String(index + 1)}`),
+      printedNumber: text(item.printedNumber),
       number,
       serial: text(item.serial, text(sheet.code)),
       grid: cardGrid,
       sourceFile,
       sourcePage,
-      status: item.status === "void" ? "void" : "active",
+      sourceCardIndex: integer(item.sourceCardIndex, 0),
+      status: item.status === "void" ? "void" : item.status === "inactive" ? "inactive" : "active",
       layout,
       reviewStatus: "ready",
     };

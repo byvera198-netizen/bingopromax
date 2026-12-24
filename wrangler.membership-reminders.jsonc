@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bingopromax-membership-reminders",
+  "main": "workers/membership-reminders/index.mjs",
+  "compatibility_date": "2026-10-30",
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["0 14 * * *"] },
+  "vars": { "APP_URL": "https://bingopromax.pages.dev" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "bingo-control-pro-db",
+      "database_id": "cd2052c1-5a5c-4542-aeeb-3d0c319f9f61"
+    }
+  ]
+}

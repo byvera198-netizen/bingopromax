@@ -12,6 +12,8 @@
     "test": "npm run build && node --test tests/*.test.mjs && tsx --test tests/*.test.ts",
     "smoke": "npm run build && node tests/production-smoke.test.mjs",
     "smoke:worker": "node scripts/worker-smoke.mjs",
+    "reminders:dev": "wrangler dev --config wrangler.membership-reminders.jsonc",
+    "reminders:deploy": "wrangler deploy --config wrangler.membership-reminders.jsonc",
     "pages:prepare": "node scripts/prepare-pages-deploy.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern work",
     "db:generate": "drizzle-kit generate"

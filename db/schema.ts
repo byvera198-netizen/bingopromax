@@ -28,7 +28,10 @@ export const cards = sqliteTable(
     cardType: text("card_type").notNull().default("classic-5x5"),
     layoutJson: text("layout_json").notNull().default("{}"),
     sourceFile: text("source_file").notNull().default("Manual"),
+    sourceSeller: text("source_seller").notNull().default(""),
+    sourceDistributor: text("source_distributor").notNull().default(""),
     sourcePage: integer("source_page").notNull().default(0),
+    sourceCardIndex: integer("source_card_index").notNull().default(0),
     status: text("status").notNull().default("active"),
     createdAt: text("created_at").notNull(),
   },
@@ -86,6 +89,7 @@ export const memberships = sqliteTable("memberships", {
   requestedAt: text("requested_at").notNull(),
   approvedAt: text("approved_at"),
   expiresAt: text("expires_at"),
+  suspendedFromStatus: text("suspended_from_status"),
 });
 
 export const winners = sqliteTable(

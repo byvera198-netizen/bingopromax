@@ -3,6 +3,8 @@
 import {
   BUILTIN_PATTERNS,
   cardLayoutFor,
+  isTraditionalBingoGrid,
+  createPatternCardLayout,
   createCardLayout,
   additionalPatternForCard,
   type BingoCard,
@@ -14,6 +16,17 @@ export interface PdfTextItem {
   transform: number[];
   width?: number;
   height?: number;
+}
+
+/** Assign a stable, page-local C1/C2/... label without changing card IDs or printed ticket numbers. */
+export function assignSourceCardIndexes(cards: BingoCard[]): BingoCard[] {
+  const nextIndexByPage = new Map<string, number>();
+  return cards.map((card) => {
+    const pageKey = `${card.sourceFile}\u0000${card.sourcePage}`;
+    const sourceCardIndex = (nextIndexByPage.get(pageKey) ?? 0) + 1;
+    nextIndexByPage.set(pageKey, sourceCardIndex);
+    return { ...card, sourceCardIndex };
+  });
 }
 
 interface PositionedNumber {
@@ -47,6 +60,7 @@ interface DetectedGrid {
 
 interface Identifier {
   value: string;
+  displayValue?: string;
   x: number;
   y: number;
 }
@@ -153,30 +167,88 @@ function sabrositoFallbackRectangles(width: number, height: number): CompactRect
   ]).flat().map((rectangle) => ({ ...rectangle, score: 70 }));
 }
 
-function additionalSheetRectangles(
+export function additionalSheetRectangles(
   width: number,
   height: number,
   hasDedicatedHeader = false,
+  formOrder: readonly string[] | null = null,
 ): CompactRectangle[] {
   const xPositions = [0.045, 0.535];
   // The supplied additional sheets use two common layouts: older pages put
   // the cards directly below their game titles, while "HOJA DE ADICIONAL"
   // pages have a taller masthead. These bands are the card body, not the
   // title/receipt area that used to contaminate regional OCR.
-  const yPositions = hasDedicatedHeader ? [0.16, 0.47, 0.77] : [0.1, 0.42, 0.75];
-  return yPositions.flatMap((y) => xPositions.map((x) => ({
+  const bands = hasDedicatedHeader
+    ? additionalSheetRowBands(formOrder)
+    : [
+        { y: 0.1, height: 0.23 },
+        { y: 0.42, height: 0.23 },
+        { y: 0.75, height: 0.23 },
+      ];
+  return bands.flatMap(({ y, height: rowHeight }) => xPositions.map((x) => ({
     x: width * x,
     y: height * y,
     width: width * 0.42,
-    height: height * (hasDedicatedHeader ? 0.22 : 0.23),
+    height: height * rowHeight,
     score: 65,
   })));
 }
 
-function numberPatternSheetRectangles(width: number, height: number): CompactRectangle[] {
+export function numberPatternSheetRectangles(
+  width: number,
+  height: number,
+  detectedGrids: GridRectangle[] = [],
+): CompactRectangle[] {
   // The supplied "HOJA DE NÚMEROS" is a two-by-two sheet of 5×5 grids.
-  // Unlike additional tickets, each numeric glyph occupies a subset of one
-  // full grid, so keep the four ticket regions separate from the page header.
+  // Prefer the actual printed grid borders: the vertical spacing varies by
+  // supplier template, so fixed coordinates either clip the lower cards or
+  // shift every OCR cell into the wrong row. Keep only the four full-page
+  // boards in the expected two-column/two-row area, excluding promo artwork.
+  const detected = detectedGrids
+    .filter((grid) =>
+      grid.width / width >= 0.34 && grid.width / width <= 0.48 &&
+      grid.height / height >= 0.21 && grid.height / height <= 0.34 &&
+      grid.x / width >= 0.02 && grid.x / width <= 0.58 &&
+      grid.y / height >= 0.2 && grid.y / height <= 0.72,
+    )
+    .sort((left, right) => left.y - right.y || left.x - right.x);
+  if (detected.length === 4) {
+    const top = detected.slice(0, 2);
+    const bottom = detected.slice(2);
+    const twoColumns = top[0].x < top[1].x && bottom[0].x < bottom[1].x;
+    const alignedRows =
+      Math.abs(top[0].y - top[1].y) < height * 0.06 &&
+      Math.abs(bottom[0].y - bottom[1].y) < height * 0.06 &&
+      bottom[0].y - top[0].y > height * 0.25;
+    if (twoColumns && alignedRows) {
+      return detected.map((grid) => ({
+        x: grid.x, y: grid.y, width: grid.width, height: grid.height, score: grid.score,
+      }));
+    }
+  }
+  // On the Yoli/AnyScanner scan, the diagonal watermark breaks the outer
+  // borders into many plausible partial grids. Those fragments are too narrow
+  // to pass the full-grid filter above, and the generic fallback starts the
+  // top row ~9% too high and the bottom row ~6% too low. Recognize that
+  // fragmentation signature and use the observed 2×2 ticket bounds instead
+  // of treating the partial fragments as complete cards.
+  const fragmentedSupplierGrids = detectedGrids.filter((grid) =>
+    grid.width / width >= 0.29 && grid.width / width <= 0.34 &&
+    grid.height / height >= 0.17 && grid.height / height <= 0.20 &&
+    grid.x / width >= 0.02 && grid.x / width <= 0.70 &&
+    grid.y / height >= 0.20 && grid.y / height <= 0.75,
+  );
+  if (fragmentedSupplierGrids.length >= 8 && width / height >= 0.68 && width / height <= 0.74) {
+    return [0.328, 0.618].flatMap((y) => [0.055, 0.510].map((x) => ({
+      x: width * x,
+      y: height * y,
+      width: width * 0.425,
+      height: height * 0.281,
+      score: 75,
+    })));
+  }
+  // Known fallback for these photographed supplier pages. The upper pair
+  // begins at 26%; the lower pair begins near 68% (not 58%).
   return [0.262, 0.676].flatMap((y) => [0.045, 0.535].map((x) => ({
     x: width * x,
     y: height * y,
@@ -202,7 +274,25 @@ export function isNumberPatternSheetHeading(text: string) {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
   const compact = normalized.replace(/[^a-z0-9]/g, "");
-  return /\bhoja\s+de\s+numer(?:o|os|0|05)\b/.test(normalized) || /hojadenumer/.test(compact);
+  return /\bhoja\s+de\s+numer(?:o|os|0|05)\b/.test(normalized) ||
+    /hojadenumer/.test(compact) ||
+    // Some suppliers identify the number tickets with this callout instead
+    // of saying “hoja de números”. The scan is often image-only, so this is
+    // also used to route the page through the anchored number-form OCR path.
+    /\bcompleta\s+los\s+numer(?:o|os|0|05)\b/.test(normalized) ||
+    /completalosnumer/.test(compact);
+}
+
+/** Detects the landscape two-ticket template with the printed Línea and Loco forms. */
+export function isLineLocoTicketSheetHeading(text: string, width: number, height: number) {
+  if (width / Math.max(height, 1) < 1.2) return false;
+  const compact = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]/g, "");
+  // Require both ticket labels, the ten-number Loco caption, and the page's
+  // “jugamos/hojas” masthead. A regular 5×5 promotion may mention Línea or
+  // Loco, but should never be routed through these fixed ticket regions.
+  return compact.includes("linea") && compact.includes("loco") &&
+    /10n(?:u|i|1|l)?mer/.test(compact) && compact.includes("hojasde");
 }
 
 function countGridValues(cards: BingoCard[]) {
@@ -252,6 +342,31 @@ export function shouldReadSpecialSheetRegions({
   return explicitSpecialMarker || specialSheetGeometry;
 }
 
+export function shouldForceImagePageOcr({
+  hasTextItems,
+  hasCards,
+  textNumberCount,
+  specialMarker,
+  underReadText,
+}: {
+  hasTextItems: boolean;
+  hasCards: boolean;
+  textNumberCount: number;
+  specialMarker: boolean;
+  underReadText: boolean;
+}) {
+  // Scanners sometimes leave a PDF text layer made only of watermark words.
+  // It is present, but has no card numbers or extracted cards, so the page
+  // still needs the visual geometry/OCR path.
+  return specialMarker || !hasTextItems || underReadText ||
+    (!hasCards && textNumberCount === 0);
+}
+
+/** On a titled additional sheet, prefer visual OCR over a noisy PDF text layer. */
+export function cardsForExplicitAdditionalSheet(textCards: BingoCard[], ocrCards: BingoCard[]) {
+  return ocrCards.length ? ocrCards : textCards;
+}
+
 export function effectiveClassicGridCount(
   classicRectangleCount: number,
   compactRectangleCount: number,
@@ -264,19 +379,71 @@ export function effectiveClassicGridCount(
     : classicRectangleCount;
 }
 
-function removeMisclassifiedClassicCards(cards: BingoCard[]) {
-  const namedCards = cards.filter((card) => card.layout?.type !== "classic-5x5");
-  if (!namedCards.length) return cards;
-  return cards.filter((card) => {
-    if (card.layout?.type !== "classic-5x5") return true;
-    const values = new Set(card.grid.filter((value) => value > 0));
-    const overlapsNamedCard = namedCards.some((named) => {
-      const namedValues = new Set(named.grid.filter((value) => value > 0));
-      const overlap = [...values].filter((value) => namedValues.has(value)).length;
-      return overlap >= Math.min(5, Math.ceil(values.size * 0.55));
-    });
-    return !overlapsNamedCard;
+function sourcePageKey(sourceFile: string, sourcePage: number) {
+  return `${sourceFile.trim().toLocaleLowerCase("es")}\u0000${sourcePage}`;
+}
+
+export function removeMisclassifiedClassicCards(
+  cards: BingoCard[],
+  explicitSpecialPages: ReadonlySet<string> = new Set(),
+) {
+  const normalizedCards = cards.map((card) => isTraditionalBingoGrid(card.grid)
+    ? { ...card, layout: createCardLayout("classic-5x5") }
+    : card);
+  const classicCardsByPage = new Map<string, BingoCard[]>();
+  for (const card of normalizedCards) {
+    if (!isTraditionalBingoGrid(card.grid) || !card.sourceFile || card.sourcePage < 1) continue;
+    const pageKey = sourcePageKey(card.sourceFile, card.sourcePage);
+    classicCardsByPage.set(pageKey, [...(classicCardsByPage.get(pageKey) ?? []), card]);
+  }
+
+  return normalizedCards.filter((card) => {
+    // A page containing a validated B-I-N-G-O 5×5 ticket is a 5×5 page. OCR
+    // can mistake text/rows within that ticket (or the page header) for a
+    // number/additional game; do not import those phantom candidates into a
+    // different category. Other pages in the same PDF are classified
+    // independently, so dedicated number/additional sheets remain eligible.
+    if (isTraditionalBingoGrid(card.grid) || card.sourcePage < 1 || !card.sourceFile) return true;
+    const pageKey = sourcePageKey(card.sourceFile, card.sourcePage);
+    // A titled additional/number/Sabrosito sheet can legitimately contain
+    // multiple formats on the same page. Keep that explicit classification;
+    // the geometry-only rule below applies to otherwise ordinary 5×5 sheets.
+    if (explicitSpecialPages.has(pageKey)) return true;
+    const classicCards = classicCardsByPage.get(pageKey) ?? [];
+    if (classicCards.length === 0 || card.layout?.type === "classic-5x5") return true;
+    return false;
   });
+}
+
+/**
+ * On a regular page, repeated complete B-I-N-G-O frames outweigh sparse OCR
+ * guesses assembled from the same printed numbers. Explicit special-sheet
+ * headings remain eligible for their intended additional formats.
+ */
+export function filterCardsForDetectedPageType(
+  cards: BingoCard[],
+  {
+    classicRectangleCount,
+    compactRectangleCount,
+    explicitSpecialSheet = false,
+  }: {
+    classicRectangleCount: number;
+    compactRectangleCount: number;
+    explicitSpecialSheet?: boolean;
+  },
+) {
+  const explicitSpecialPages = explicitSpecialSheet
+    ? new Set(cards
+        .filter((card) => card.sourceFile && card.sourcePage > 0)
+        .map((card) => sourcePageKey(card.sourceFile, card.sourcePage)))
+    : new Set<string>();
+  const normalizedCards = removeMisclassifiedClassicCards(cards, explicitSpecialPages);
+  if (!shouldSuppressFalseSpecialCards({
+    classicRectangleCount,
+    compactRectangleCount,
+    explicitSpecialSheet,
+  })) return normalizedCards;
+  return normalizedCards.filter((card) => card.layout?.type === "classic-5x5");
 }
 
 export function removeSabrositoCardsFromClassicSheets(
@@ -334,6 +501,7 @@ function groupLineBands(values: Array<{ position: number; strength: number }>) {
 function lineSequences(
   lines: Array<{ position: number; strength: number }>,
   fullSize: number,
+  spacingTolerance = 0.16,
 ) {
   const sequences: number[][] = [];
   for (let first = 0; first < lines.length; first += 1) {
@@ -350,14 +518,18 @@ function lineSequences(
       const positions = [lines[first].position, lines[second].position];
       let valid = true;
       for (let index = 2; index < 6; index += 1) {
-        const expected = lines[first].position + spacing * index;
+        // Track the expected next interval from the previous matched line.
+        // Referencing the first line accumulates scan drift: a six-row grid
+        // with 2–3 px variation per row can miss its final border even though
+        // each adjacent interval is clean.
+        const expected = positions[positions.length - 1] + spacing;
         const match = lines
           .filter((line) => line.position > positions[positions.length - 1])
           .map((line) => ({
             position: line.position,
             distance: Math.abs(line.position - expected),
           }))
-          .filter((line) => line.distance <= spacing * 0.16)
+          .filter((line) => line.distance <= spacing * spacingTolerance)
           .sort((a, b) => a.distance - b.distance)[0];
         if (!match) {
           valid = false;
@@ -379,28 +551,42 @@ export function detectGridRectangles(
   rgba: Uint8ClampedArray | Uint8Array,
   width: number,
   height: number,
+  options: {
+    luminanceThreshold?: number;
+    verticalRunRatio?: number;
+    horizontalRunRatio?: number;
+  } = {},
 ) {
+  const luminanceThreshold = options.luminanceThreshold ?? 112;
+  const verticalRunRatio = options.verticalRunRatio ?? 0.1;
+  const horizontalRunRatio = options.horizontalRunRatio ?? 0.26;
   const isDark = (x: number, y: number) => {
     const offset = (y * width + x) * 4;
     const red = rgba[offset];
     const green = rgba[offset + 1];
     const blue = rgba[offset + 2];
-    return red * 0.3 + green * 0.59 + blue * 0.11 < 112;
+    return red * 0.3 + green * 0.59 + blue * 0.11 < luminanceThreshold;
   };
   const horizontal = groupLineBands(
     Array.from({ length: height }, (_, y) => ({
       position: y,
       strength: longestDarkRun(width, (x) => isDark(x, y), 3),
-    })).filter((line) => line.strength >= width * 0.16),
+    // Use a meaningful fraction of page width so OCR text (ticket IDs and
+    // promo copy) is not mistaken for a missing grid border. True 5×5 rows
+    // span roughly half the page in two-column ticket sheets.
+    })).filter((line) => line.strength >= width * horizontalRunRatio),
   );
   const vertical = groupLineBands(
     Array.from({ length: width }, (_, x) => ({
       position: x,
       strength: longestDarkRun(height, (y) => isDark(x, y), 3),
-    })).filter((line) => line.strength >= height * 0.1),
+    })).filter((line) => line.strength >= height * verticalRunRatio),
   );
-  const horizontalSequences = lineSequences(horizontal, height);
-  const verticalSequences = lineSequences(vertical, width);
+  // Horizontal grid lines are often interrupted by watermarks and printed
+  // ticket headers. Their small per-row spacing drift accumulates across five
+  // rows, so allow a little more tolerance than the straighter vertical rules.
+  const horizontalSequences = lineSequences(horizontal, height, 0.18);
+  const verticalSequences = lineSequences(vertical, width, 0.18);
   const rectangles: GridRectangle[] = [];
 
   for (const horizontalLines of horizontalSequences) {
@@ -698,7 +884,10 @@ function tokensFromTextItems(items: PdfTextItem[]) {
 
 function identifiersFromTextItems(items: PdfTextItem[]) {
   const identifiers: Identifier[] = [];
-  const tabExpression = /(?:tab(?:la)?|ticket|serie)\s*#?\s*([a-z0-9][a-z0-9._-]{0,23})/giu;
+  const additionalLabel = /\b(ADI[Y-]?\s*\d+)\s*#\s*(\d{3,10})\b/giu;
+  // ``Tab-3``/``Tab-4`` label a grid's position on some sheets; they are not
+  // the printed card number. Capture the actual code printed after # instead.
+  const tabExpression = /(?:ticket|serie)\s*#?\s*([a-z0-9][a-z0-9._-]{0,23})/giu;
   const bareNumber = /#\s*([0-9]{3,}(?:[-_][a-z0-9]{1,8})?)/giu;
   // Bingo-generated 5×5 sheets commonly print the ticket identifier alone
   // below each grid (for example BP-2026-...-C1), without the word “cartón”.
@@ -709,32 +898,62 @@ function identifiersFromTextItems(items: PdfTextItem[]) {
     /(?:cart[oó]n|tabla|ticket|serie)\s*(?:n(?:úm(?:ero)?)?\.?|n[°ºo]?|#)?\s*[:\-]?\s*([a-z0-9][a-z0-9._-]{0,23})/giu;
   for (const item of items) {
     if (item.transform.length < 6) continue;
+    for (const match of item.str.matchAll(additionalLabel)) {
+      identifiers.push({
+        value: match[2],
+        displayValue: `#${match[2]}`,
+        x: item.transform[4] + (match.index ?? 0),
+        y: item.transform[5],
+      });
+    }
     for (const match of item.str.matchAll(expression)) {
       identifiers.push({
         value: match[1],
+        displayValue: `#${match[1]}`,
         x: item.transform[4],
         y: item.transform[5],
       });
     }
     for (const match of item.str.matchAll(tabExpression)) {
-      identifiers.push({ value: match[1], x: item.transform[4], y: item.transform[5] });
+      identifiers.push({ value: match[1], displayValue: `#${match[1]}`, x: item.transform[4], y: item.transform[5] });
     }
     for (const match of item.str.matchAll(bareNumber)) {
-      identifiers.push({ value: match[1], x: item.transform[4] + (match.index ?? 0), y: item.transform[5] });
+      identifiers.push({ value: match[1], displayValue: `#${match[1]}`, x: item.transform[4] + (match.index ?? 0), y: item.transform[5] });
     }
     for (const match of item.str.matchAll(printedCardId)) {
-      identifiers.push({ value: match[1], x: item.transform[4] + (match.index ?? 0), y: item.transform[5] });
+      identifiers.push({ value: match[1], displayValue: match[1], x: item.transform[4] + (match.index ?? 0), y: item.transform[5] });
     }
   }
-  return identifiers.filter(
-    (identifier, index, all) =>
-      all.findIndex(
-        (other) =>
-          other.value === identifier.value &&
-          Math.abs(other.x - identifier.x) < 2 &&
-          Math.abs(other.y - identifier.y) < 2,
+  return identifiers
+    // Prefer the actual # code over nearby positional labels. Form names are
+    // shown separately as the card layout.
+    .sort((left, right) => (right.displayValue?.length ?? 0) - (left.displayValue?.length ?? 0))
+    .filter((identifier, index, all) =>
+      all.findIndex((other) =>
+        other.value === identifier.value &&
+        Math.abs(other.x - identifier.x) < 18 &&
+        Math.abs(other.y - identifier.y) < 2,
       ) === index,
-  );
+    );
+}
+
+/** Recover a printed ticket/batch code from the page heading OCR. */
+export function printedNumberFromOcrText(text: string) {
+  const normalize = (value: string) => value
+    .replace(/[Oo]/g, "0")
+    .replace(/[Il|]/g, "1");
+  const explicit = text.match(/#\s*([0-9OoIl|]{3,10})\b/i)?.[1];
+  if (explicit) return `#${normalize(explicit)}`;
+  // Some scans lose the # glyph but retain the ADIS label next to its code.
+  const additional = text.match(/\bADIS[-\s]?\d+\s*#?\s*([0-9]{3,10})\b/i)?.[1];
+  return additional ? `#${additional}` : "";
+}
+
+function commonPrintedNumber(identifiers: Identifier[]) {
+  const codes = [...new Set(identifiers
+    .map((identifier) => identifier.displayValue ?? `#${identifier.value}`)
+    .filter((value) => /^#\d{3,10}$/.test(value)))];
+  return codes.length === 1 ? codes[0] : "";
 }
 
 export function hasAdditionalGameMarker(items: PdfTextItem[]) {
@@ -747,7 +966,8 @@ export function hasAdditionalGameMarker(items: PdfTextItem[]) {
   // (for example “2 H. SABROSITO”).  That text must not force the expensive
   // special-sheet OCR path; only an explicit sheet heading identifies a
   // Sabrosito/additional page.
-  return /\bhoja\s+de\s+(?:adicional|numero(?:s)?)\b|\bhoja\s+de\s+sabrosit(?:o|os)\b/.test(text);
+  return /\bhoja\s+de\s+(?:adicional|numero(?:s)?)\b|\bhoja\s+de\s+sabrosit(?:o|os)\b|\bad[i1l][sy]?\s*[-#]?\s*\d\s*#?\s*\d{4,}/.test(text) ||
+    isNumberPatternSheetHeading(text);
 }
 
 export function isSabrositoSheetHeading(text: string) {
@@ -773,31 +993,64 @@ export function isExplicitSpecialSheetHeading(text: string) {
   const compact = normalized.replace(/[^a-z0-9]/g, "");
   return /\bhoja\s+de\s+(?:adiciona(?:l|1)?|numeros?)/.test(normalized) ||
     /hojade(?:adiciona(?:l|1)?|numeros?)/.test(compact) ||
-    /\bad[i1l][\s-]*\d\s*#?\d{4,}/.test(normalized);
+    /\bad[i1l][sy]?[\s-]*\d\s*#?\s*\d{4,}/.test(normalized) ||
+    isNumberPatternSheetHeading(text);
+}
+
+/** Only trust the additional-game masthead, not an incidental word in a promo. */
+export function isDedicatedAdditionalSheetHeading(text: string) {
+  const normalized = text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const compact = normalized.replace(/[^a-z0-9]/g, "");
+  return /\bhoja\s+(?:de\s+)?adicional(?:es)?\b/.test(normalized) ||
+    /hojadeadicional(?:es)?/.test(compact);
+}
+
+/** Regular 5x5 sheets can accidentally match a sparse additional-game shape. */
+export function shouldSuppressFalseSpecialCards({
+  classicRectangleCount,
+  compactRectangleCount,
+  explicitSpecialSheet,
+}: {
+  classicRectangleCount: number;
+  compactRectangleCount: number;
+  explicitSpecialSheet: boolean;
+}) {
+  return !explicitSpecialSheet &&
+    (classicRectangleCount >= 2 || compactRectangleCount > 35);
 }
 
 export function shouldProbeSabrositoGeometryFallback({
   explicitHeading,
+  explicitSpecialSheet = false,
   classicRectangleCount,
   compactRectangleCount,
 }: {
   explicitHeading: boolean;
+  explicitSpecialSheet?: boolean;
   classicRectangleCount: number;
   compactRectangleCount: number;
 }) {
+  if (explicitSpecialSheet) return false;
   if (classicRectangleCount >= 2) return false;
   // A genuine ten-ticket sheet produces about ten compact frames. Ordinary
   // 5×5 pages produce many more small cell/frame candidates, and should not
   // be sampled as if they were two columns of Sabrositos.
+  // The frame detector can produce a few duplicates where a ticket border is
+  // interrupted by the scan watermark. Ten real tickets can therefore yield
+  // 16–20 compact rectangles. Additional-game pages also create 13–15 frames,
+  // so require at least 16 and never use this heuristic on a titled special page.
   return explicitHeading ||
-    (compactRectangleCount >= 8 && compactRectangleCount <= 16);
+    (compactRectangleCount >= 16 && compactRectangleCount <= 24);
 }
 
-function expectedSpecialCardCount(items: PdfTextItem[]) {
-  const text = items.map((item) => item.str).join(" ").toLocaleLowerCase("es");
+export function expectedSpecialCardCount(items: PdfTextItem[]) {
+  const text = items.map((item) => item.str).join(" ").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
   if (/hoja\s+de\s+sabrosit/.test(text)) return 10;
-  if (/hoja\s+de\s+adicional/.test(text)) return 6;
-  if (/hoja\s+de\s+numero/.test(text)) return 8;
+  if (/hoja\s+de\s+adicional|\bad[i1l][sy]?\s*[-#]?\s*1\s*#?\s*\d{4,}/.test(text)) return 6;
+  if (/hoja\s+de\s+numero/.test(text) || isNumberPatternSheetHeading(text)) return 4;
   return 0;
 }
 
@@ -1036,9 +1289,16 @@ function cardsFromDetectedGrids(
       }))
       .filter(({ identifier }) => identifier.y >= detected.y - 90)
       .sort((a, b) => a.distance - b.distance)[0]?.identifier;
-    const layout = detected.layout ?? cardLayoutFor({ grid: detected.grid });
+    const layout = isTraditionalBingoGrid(detected.grid)
+      ? createCardLayout("classic-5x5")
+      : detected.layout ?? cardLayoutFor({ grid: detected.grid });
     const reviewNotes = [...(detected.reviewNotes ?? [])];
     let number = nearestIdentifier?.value ?? "";
+    // The human-facing number is the actual printed # code, even when the
+    // same batch/ticket code appears on several cards. Keep the internal
+    // ``number`` below unique for storage and gameplay; never invent a number
+    // from the card's position in the sheet.
+    const printedNumber = nearestIdentifier?.displayValue ?? (nearestIdentifier ? `#${nearestIdentifier.value}` : "");
     // A sheet of additional games normally prints the same batch number on
     // every mini-card (for example ``#015263`` appears six times).  Keeping
     // that value verbatim makes the first card save and all remaining cards
@@ -1102,6 +1362,7 @@ function cardsFromDetectedGrids(
     if (number) usedNumbers.add(number.toLowerCase());
     return {
       id: crypto.randomUUID(),
+      printedNumber,
       number,
       serial: "",
       grid: detected.grid,
@@ -1130,10 +1391,13 @@ export function mergeDetectedCards(...groups: BingoCard[][]) {
     const layout = card.layout;
     const named = layout && layout.type !== "classic-5x5" && layout.type !== "custom";
     const notes = card.reviewNotes?.length ?? 0;
-    return (named ? 100 : 0) + (layout?.type === "custom" ? 40 : 0) + card.grid.length - notes;
+    return (card.printedNumber ? 1000 : 0) + (named ? 100 : 0) + (layout?.type === "custom" ? 40 : 0) + card.grid.length - notes;
   };
   for (const group of groups) {
-    for (const card of group) {
+    for (const candidate of group) {
+      const card = isTraditionalBingoGrid(candidate.grid)
+        ? { ...candidate, layout: createCardLayout("classic-5x5") }
+        : candidate;
       const key = detectionKey(card);
       const current = merged.get(key);
       if (!current || quality(card) > quality(current)) merged.set(key, card);
@@ -1176,6 +1440,17 @@ function additionalLayout(
   };
 }
 
+function geometricAdditionalLayout(name: string): CardLayout {
+  const normalizeName = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const normalizedName = normalizeName(name);
+  const pattern = BUILTIN_PATTERNS.find((candidate) =>
+    candidate.category === "Juegos adicionales" &&
+    (normalizeName(candidate.name) === normalizedName ||
+      (normalizedName === "cruz" && candidate.id === "adicional-cruz-adicional")),
+  );
+  return pattern ? createPatternCardLayout(pattern, name) : additionalLayout(name, []);
+}
+
 const specialCardDefinitions: SpecialCardDefinition[] = [
   // Some Sabrosito sheets (especially scanned/back pages) do not preserve
   // their outer card rectangles. The five values remain arranged as 3 + 2,
@@ -1194,56 +1469,28 @@ const specialCardDefinitions: SpecialCardDefinition[] = [
     rowLengths: [1, 5, 1, 1, 3],
   },
   {
-    layout: additionalLayout("Mini O", [
-      { row: 0, column: 1 }, { row: 0, column: 2 }, { row: 0, column: 3 },
-      { row: 1, column: 1 }, { row: 1, column: 2 }, { row: 1, column: 3 },
-      { row: 2, column: 1 }, { row: 2, column: 2 }, { row: 2, column: 3 },
-    ]),
+    layout: geometricAdditionalLayout("Mini O"),
     rowLengths: [3, 2, 3],
-    freeIndexes: [4],
   },
   {
-    layout: additionalLayout("Sonrisa", [
-      { row: 0, column: 1 }, { row: 0, column: 3 },
-      { row: 1, column: 0 }, { row: 1, column: 4 },
-      { row: 2, column: 1 }, { row: 2, column: 2 }, { row: 2, column: 3 },
-    ]),
+    layout: geometricAdditionalLayout("Sonrisa"),
     rowLengths: [2, 2, 3],
   },
   {
-    layout: additionalLayout("Perrito", [
-      { row: 0, column: 1 }, { row: 0, column: 2 },
-      { row: 1, column: 2 }, { row: 1, column: 3 },
-      { row: 2, column: 1 }, { row: 2, column: 2 }, { row: 2, column: 3 },
-      { row: 3, column: 1 }, { row: 3, column: 3 },
-    ]),
+    layout: geometricAdditionalLayout("Perrito"),
     rowLengths: [2, 2, 3, 2],
   },
   {
-    layout: additionalLayout("Cruz", [
-      { row: 0, column: 2 },
-      { row: 1, column: 0 }, { row: 1, column: 1 }, { row: 1, column: 2 }, { row: 1, column: 3 }, { row: 1, column: 4 },
-      { row: 2, column: 2 },
-      { row: 3, column: 2 },
-    ]),
+    layout: geometricAdditionalLayout("Cruz"),
     rowLengths: [1, 5, 1, 1],
   },
   {
-    layout: additionalLayout("Más", [
-      { row: 0, column: 2 }, { row: 1, column: 2 },
-      { row: 2, column: 0 }, { row: 2, column: 1 }, { row: 2, column: 2 }, { row: 2, column: 3 }, { row: 2, column: 4 },
-      { row: 3, column: 2 }, { row: 4, column: 2 },
-    ]),
+    layout: geometricAdditionalLayout("Más"),
     rowLengths: [1, 1, 4, 1, 1],
-    freeIndexes: [4],
   },
   {
-    layout: additionalLayout("Martillo", [
-      { row: 0, column: 3 }, { row: 1, column: 2 },
-      { row: 2, column: 0 }, { row: 2, column: 1 }, { row: 2, column: 3 },
-      { row: 3, column: 0 }, { row: 3, column: 1 }, { row: 3, column: 4 },
-    ]),
-    rowLengths: [1, 1, 3, 3],
+    layout: geometricAdditionalLayout("Martillo"),
+    rowLengths: [1, 1, 3, 2, 1],
   },
   { layout: createCardLayout("avion-9"), rowLengths: [1, 2, 3, 2, 1] },
   { layout: createCardLayout("flecha-9"), rowLengths: [3, 2, 2, 1, 1] },
@@ -1424,15 +1671,21 @@ function detectSpecialCardGrids(numbers: PositionedNumber[]) {
     for (const first of segments.filter((segment) => segment.values.length === definition.rowLengths[0])) {
       const rows = [first];
       let previous = first;
-      for (const expectedLength of definition.rowLengths.slice(1)) {
+      for (const [rowIndex, expectedLength] of definition.rowLengths.slice(1).entries()) {
+        // The printed 10-number Loco ticket includes a non-playing “LOCO
+        // AQUÍ” label between its five-number band and the next numbered
+        // cell. Full-page OCR ignores that label, leaving an intentionally
+        // larger vertical gap between those two number rows. Bridge only
+        // that known gap for this layout; other forms retain the stricter
+        // spacing guard to avoid stitching neighboring tickets.
+        const maxRowGap = definition.layout.type === "loco-10" && rowIndex === 1
+          ? Math.max(180, median(previous.values.map((value) => value.height)) * 4.5)
+          : Math.max(55, Math.min(100, median(previous.values.map((value) => value.height)) * 3.2));
         const next = segments
           .filter((segment) =>
             segment.values.length === expectedLength &&
             segment.y < previous.y - 12 &&
-            previous.y - segment.y < Math.max(
-              55,
-              Math.min(100, median(previous.values.map((value) => value.height)) * 3.2),
-            ) &&
+            previous.y - segment.y < maxRowGap &&
             // The additional cards are not always centered row-by-row: the
             // wide middle row of Cruz/Más and the stepped Perrito/Martillo
             // rows can shift the row center considerably. Keep the match
@@ -1515,7 +1768,8 @@ export function extractCardsFromTextItems(
   const tokens = tokensFromTextItems(items);
   const identifiers = identifiersFromTextItems(items);
   const classicGridCount = detectPositionedGrids(tokens).length;
-  return removeSabrositoCardsFromClassicSheets(mergeDetectedCards(
+  const explicitSpecialSheet = hasAdditionalGameMarker(items);
+  return filterCardsForDetectedPageType(removeSabrositoCardsFromClassicSheets(mergeDetectedCards(
     cardsFromTokens(tokens, fileName, page, identifiers),
     cardsFromDetectedGrids(
       detectSpecialCardGrids(tokens),
@@ -1523,7 +1777,11 @@ export function extractCardsFromTextItems(
       page,
       identifiers,
     ),
-  ), classicGridCount);
+  ), classicGridCount), {
+    classicRectangleCount: classicGridCount,
+    compactRectangleCount: 0,
+    explicitSpecialSheet,
+  });
 }
 
 const bingoColumnRanges = [
@@ -2839,6 +3097,137 @@ const supplierAdditionalSheetForms = [
 const geometricAdditionalSheetForms = [
   "Sonrisa", "Mini O", "Perrito", "Cruz", "Más", "Martillo",
 ] as const;
+const classicAdditionalSheetOrder = [
+  { label: "linea", aliases: ["linea", "linea de 5 numeros"], name: "Línea de 5 números" },
+  { label: "loco", aliases: ["loco", "llena el loco"], name: "Llena el loco (11 números)" },
+  { label: "echeleche", aliases: ["eche leche", "eche leche llenalo"], name: "Eche leche (7 números)" },
+  { label: "bombombum", aliases: ["bombombum", "bom bom bum", "bombombum llenalo"], name: "Bom bom bum (8 números)" },
+  { label: "kekekeke", aliases: ["kekekeke", "keke keke", "keke keke llenalo"], name: "Keke Keke (6 números)" },
+  { label: "yapa", aliases: ["yapa"], name: "Yapa 3×3" },
+] as const;
+
+export function additionalSheetRowBands(formOrder: readonly string[] | null) {
+  const normalized = (formOrder ?? []).map(normalizeOcrLabel);
+  const classicSheet = normalized.includes(normalizeOcrLabel("Línea de 5 números"));
+  const supplierSheet = normalized.includes(normalizeOcrLabel("Avión"));
+  const geometricSheet = normalized.includes(normalizeOcrLabel("Sonrisa"));
+  if (classicSheet) {
+    // Classic ADIY sheets place the six games in three horizontal bands.
+    // The middle games (Eche leche / Bombombum) extend well below their
+    // titles; a 0.16-height crop clipped their lower numbers and made valid
+    // cards look incomplete. Keep each crop inside its own row while
+    // covering the full printed shapes, regardless of the supplier name.
+    return [
+      // These start at the printed number area, not at the title/header.
+      // Earlier offsets began below the first line of numbers and cut the
+      // bottom of the last row, producing partial Linea/Loco tickets.
+      { y: 0.18, height: 0.245 },
+      { y: 0.465, height: 0.22 },
+      { y: 0.72, height: 0.245 },
+    ] as const;
+  }
+  if (supplierSheet) {
+    // The Avión/Flecha/Espada/Pesa/Rombo/Bomba print has three large,
+    // evenly spaced boxes. Their numbers sit much lower on the page than the
+    // headline, so don't reuse header-relative or classic-template offsets.
+    return [
+      { y: 0.17, height: 0.21 },
+      { y: 0.47, height: 0.21 },
+      { y: 0.73, height: 0.245 },
+    ] as const;
+  }
+  if (geometricSheet) {
+    // Sonrisa/Mini O/Perrito/Cruz/Más/Martillo have a shorter header and
+    // their upper numbers begin above the generic additional-sheet crop.
+    return [
+      { y: 0.19, height: 0.2 },
+      { y: 0.455, height: 0.21 },
+      // The bottom row begins at ~75% of the page. Starting at 69% included
+      // too much blank area above the cards and clipped their last row.
+      { y: 0.75, height: 0.22 },
+    ] as const;
+  }
+  // Preserve the geometry used by the other established additional-sheet
+  // family and by pages whose heading does not identify a known template.
+  return [
+    { y: 0.24, height: 0.22 },
+    { y: 0.5, height: 0.18 },
+    { y: 0.72, height: 0.2 },
+  ] as const;
+}
+
+/**
+ * Centers of the printed values in the six geometric additional-game panels.
+ * These are relative to each panel's cropped body, not to a regular 5×5
+ * grid: the print layouts have uneven row spacing (and some irregular
+ * columns), so deriving positions from the abstract card cells shifts OCR
+ * values into adjacent cells.
+ */
+export function additionalSheetCellCenters(layoutName: string): Array<[number, number]> | null {
+  const centers: Record<string, Array<[number, number]>> = {
+    Sonrisa: [[.30,.175],[.70,.175],[.10,.585],[.90,.585],[.30,.785],[.50,.785],[.69,.785]],
+    // On the printed sheet, the center date/serial sits between rows two and
+    // three; using a regular 3×3 vertical grid sampled that text instead of
+    // the ball values and left Mini O incomplete.
+    "Mini O": [[.29,.175],[.52,.175],[.72,.175],[.29,.50],[.72,.50],[.29,.65],[.52,.65],[.713,.65]],
+    Perrito: [[.16,.31],[.34,.31],[.29,.50],[.70,.50],[.29,.71],[.49,.71],[.70,.71],[.29,.90],[.70,.90]],
+    Cruz: [[.52,.10],[.10,.30],[.29,.30],[.52,.30],[.71,.30],[.90,.30],[.52,.60],[.52,.79]],
+    Más: [[.50,.15],[.50,.315],[.07,.51],[.28,.51],[.70,.51],[.89,.51],[.50,.72],[.50,.89]],
+    // Martillo's first ball (47) is in the upper-right corner; the second
+    // (45) is centered below it. The swapped centers caused 47 to be read
+    // from watermark/date content and left most Martillo cards unresolved.
+    Martillo: [[.79,.14],[.52,.32],[.13,.50],[.34,.50],[.70,.50],[.13,.70],[.34,.70],[.91,.90]],
+  };
+  return centers[layoutName] ?? null;
+}
+
+export function normalizedCellCenter(row: number, column: number, rows: number, columns: number): [number, number] {
+  return [
+    Number(((column + 0.5) / Math.max(columns, 1)).toFixed(4)),
+    Number((rows === 3 ? (row === 1 ? 0.5 : row === 0 ? 0.2 : 0.8) : (row + 0.5) / Math.max(rows, 1)).toFixed(4)),
+  ];
+}
+
+export function additionalOcrCellCenter(
+  layoutName: string,
+  row: number,
+  column: number,
+  rows: number,
+  columns: number,
+): [number, number] {
+  // The ADIY sheet prints Eche Leche and Bombombum as two centered blocks;
+  // Yapa is three horizontal rows. The catalog's abstract cell coordinates
+  // do not reflect the physical spacing in these compact printed shapes.
+  if (layoutName === "Eche leche (7 números)") {
+    // ADIY-3 has a wide gap in its 4+3 layout: the top row is split into two
+    // pairs around the date/serial, while the lower three are centered.
+    const x = row === 0 ? [0.11, 0.31, 0.71, 0.91][column] : [0.21, 0.51, 0.82][column];
+    return [x ?? 0.5, row === 0 ? 0.30 : 0.60];
+  }
+  if (layoutName === "Keke Keke (6 números)") {
+    // ADIY-5 is a six-circle hexagon: the middle pair is inset toward the
+    // centre, unlike the outer pairs above and below it.
+    const x = row === 1
+      ? (column === 0 ? 0.30 : 0.70)
+      : (column === 0 ? 0.105 : 0.895);
+    return [x, [0.17, 0.49, 0.83][row] ?? 0.5];
+  }
+  if (layoutName === "Bom bom bum (8 números)") {
+    // Four diamonds form each of two separated 2×2 clusters, with the
+    // serial/date gap between clusters.
+    return [[0.10, 0.29, 0.70, 0.87][column] ?? 0.5, row === 0 ? 0.30 : 0.59];
+  }
+  if (layoutName === "Yapa 3×3") {
+    return [([0.10, 0.50, 0.885][column] ?? 0.5), ([0.17, 0.49, 0.83][row] ?? 0.5)];
+  }
+  if (layoutName === "Línea de 5 números") {
+    return [Number((0.1 + column * 0.2).toFixed(4)), [0.14, 0.30, 0.47, 0.65, 0.8][row] ?? 0.5];
+  }
+  if (layoutName.startsWith("Llena el loco")) {
+    return [Number((0.1 + column * 0.2).toFixed(4)), [0.14, 0.30, 0.47, 0.63, 0.8][row] ?? 0.5];
+  }
+  return normalizedCellCenter(row, column, rows, columns);
+}
 
 function normalizeOcrLabel(text: string) {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
@@ -2853,9 +3242,36 @@ export function additionalFormOrderForHeading(text: string): readonly string[] |
   ).length;
   const supplierMatches = countMatches(supplierAdditionalSheetForms);
   const geometricMatches = countMatches(geometricAdditionalSheetForms);
+  const classicMatches = classicAdditionalSheetOrder.filter(({ aliases }) =>
+    aliases.some((alias) => label.includes(normalizeOcrLabel(alias))),
+  ).length;
+  // This supplier identifies this exact six-form family with ADIY-1…ADIY-6.
+  // Unlike the general ADIS code, it is sufficient evidence on its own: the
+  // OCR header can lose every game title while retaining the high-contrast
+  // ADIY ticket marker. Assigning the fixed order prevents a partial text
+  // layer from turning Eche, Bombombum, Keke or Yapa into Línea/Loco.
+  if (/\badiy\s*[-#]?\s*[1-6]\b/i.test(text)) {
+    return classicAdditionalSheetOrder.map(({ name }) => name);
+  }
+  const hasClassicMasthead = /hoja\s+de\s+adicional|hojadeadicional|adiy\s*[-#]?\s*1/i.test(text);
+  if ((classicMatches >= 3 || (hasClassicMasthead && classicMatches >= 1)) &&
+    classicMatches > supplierMatches && classicMatches > geometricMatches) {
+    return classicAdditionalSheetOrder.map(({ name }) => name);
+  }
   if (supplierMatches >= 2 && supplierMatches > geometricMatches) return supplierAdditionalSheetForms;
   if (geometricMatches >= 2 && geometricMatches > supplierMatches) return geometricAdditionalSheetForms;
   return null;
+}
+
+/**
+ * A list of game names can appear as a promotion on a traditional 5×5 page.
+ * Use it to classify a sheet only when OCR also sees its own masthead or an
+ * ADIS ticket identifier; otherwise the regular grid geometry takes priority.
+ */
+export function additionalFormOrderForDedicatedHeading(text: string): readonly string[] | null {
+  const explicitAdditionalSheet = isDedicatedAdditionalSheetHeading(text) ||
+    /\bad[i1l][sy]?[\s-]*\d\s*#?\s*\d{4,}/i.test(text);
+  return explicitAdditionalSheet ? additionalFormOrderForHeading(text) : null;
 }
 
 export function specialCellRelativePosition(
@@ -2876,6 +3292,15 @@ function expectedFormFromLabel(text: string, definitions: SpecialCardDefinition[
     label.includes(normalizeOcrLabel(name)),
   );
   if (known) return definitions.find((definition) => definition.layout.name === known);
+  const classic = classicAdditionalSheetOrder.find(({ aliases }) =>
+    aliases.some((alias) => label.includes(normalizeOcrLabel(alias))),
+  );
+  if (classic) return definitions.find((definition) => definition.layout.name === classic.name);
+  const adiyIndex = label.match(/adiy([1-6])/i)?.[1];
+  if (adiyIndex) {
+    const name = classicAdditionalSheetOrder[Number(adiyIndex) - 1]?.name;
+    return definitions.find((definition) => definition.layout.name === name);
+  }
   const numericLabel = label.match(/(?:forma(?:adicional)?|numero)?(?:adicional)?#?([134579])(?:\D|$)/);
   if (!numericLabel) return undefined;
   return definitions.find((definition) =>
@@ -2929,6 +3354,13 @@ export function reconcileOcrReadings(readings: AssignedOcrCell[]) {
   };
 }
 
+/** Two strong, independently preprocessed readings settle a number-sheet cell. */
+export function reconcileNumberCellReadings(readings: AssignedOcrCell[]) {
+  const result = reconcileOcrReadings(readings);
+  const confirmations = readings.filter((item) => item.value === result.value && item.confidence >= 65);
+  return confirmations.length >= 2 ? { ...result, uncertain: false } : result;
+}
+
 /** Assigns cropped-page OCR words to known sparse-form cells, one-to-one. */
 export function assignOcrNumbersToCardCellsWithConfidence(
   candidates: PositionedOcrNumber[],
@@ -2971,13 +3403,29 @@ export function assignOcrNumbersToCardCells(
   return assignOcrNumbersToCardCellsWithConfidence(candidates, positions).map(({ value }) => value);
 }
 
+/** Additional-form batch OCR gets a per-cell confirmation for short or weak reads. */
+export function shouldRetryBatchedCardCell(
+  kind: "additional" | "number" | "line-loco",
+  value: number,
+  confidence: number,
+) {
+  if (!Number.isInteger(value) || value < 1 || value > 75) return true;
+  if (value < 10) return true;
+  // Additional sheets have a watermark, irregular geometry and no B-I-N-G-O
+  // column range to catch an adjacent value. Require a stronger batch OCR
+  // result before skipping the isolated-cell reader.
+  if (kind === "additional" || kind === "line-loco") return confidence < 90;
+  return confidence < 50;
+}
+
 async function recognizeAnchoredSheetCards(
   source: HTMLCanvasElement,
   worker: OcrWorker,
   fileName: string,
   pageNumber: number,
-  kind: "additional" | "number",
+  kind: "additional" | "number" | "line-loco",
   additionalFormOrder: readonly string[] | null = null,
+  detectedNumberGrids: GridRectangle[] = [],
 ) {
   const cards: BingoCard[] = [];
   const normalizeRect = (x: number, y: number, width: number, height: number) => ({
@@ -3001,8 +3449,47 @@ async function recognizeAnchoredSheetCards(
     x: number,
     y: number,
     size: number,
-    options: { allowedRange?: [number, number]; preferGrayscale?: boolean } = {},
+    options: {
+      allowedRange?: [number, number];
+      preferGrayscale?: boolean;
+      verifyShortRead?: boolean;
+      aggressive?: boolean;
+      cellSize?: [number, number];
+    } = {},
   ) => {
+    if (options.cellSize) {
+      // A printed bingo cell contains a *number*, not a single character.
+      // PSM 10 truncates 14/24/41/59/75 to 1/2/4/5/7 on these scans.
+      // Crop the full rectangular cell, excluding its border, and read it as
+      // one text line. Keep the column range as a check, never invent digits.
+      const [cellWidth, cellHeight] = options.cellSize;
+      const [minimum, maximum] = options.allowedRange ?? [1, 75];
+      const readCell = async (psm: "7" | "8" | "13", threshold?: number): Promise<AssignedOcrCell> => {
+        const width = Math.max(1, cellWidth * 0.82);
+        const height = Math.max(1, cellHeight * 0.78);
+        const crop = makeCanvas(width * 3, height * 3);
+        if (!crop) return { value: 0, confidence: 0 };
+        crop.context.drawImage(source,
+          source.width * x - width / 2, source.height * y - height / 2,
+          width, height, 0, 0, crop.canvas.width, crop.canvas.height);
+        if (threshold) binarizeNumbers(crop.canvas, crop.context, { luminance: threshold, chroma: 100 });
+        await worker.setParameters({ tessedit_char_whitelist: "0123456789", tessedit_pageseg_mode: psm, preserve_interword_spaces: "1" });
+        const result = await worker.recognize(crop.canvas, {}, { blocks: false, tsv: false, text: true });
+        const text = result.data.text.trim();
+        const value = /^\d{1,2}$/.test(text) ? Number(text) : 0;
+        return { value: value >= minimum && value <= maximum ? value : 0, confidence: result.data.confidence ?? 0 };
+      };
+      const first = await readCell("8", 125);
+      const second = await readCell("7");
+      if (first.value && first.value === second.value && first.confidence >= 65) {
+        return { value: first.value, confidence: Math.max(first.confidence, second.confidence) };
+      }
+      const third = await readCell("13", 115);
+      const readings = [first, second, third];
+      const reconciled = reconcileNumberCellReadings(readings);
+      return { ...reconciled, uncertain: reconciled.uncertain ||
+        (reconciled.value > 0 && reconciled.value < 10 && readings.filter((item) => item.value === reconciled.value).length < 3) };
+    }
     const side = Math.min(size, source.width * 0.095, source.height * 0.055);
     const [minimum, maximum] = options.allowedRange ?? [1, 75];
     const recognize = async (
@@ -3034,23 +3521,58 @@ async function recognizeAnchoredSheetCards(
     // a 6 into a 5 on watermarked sheets. Number-form cards also have strict
     // B-I-N-G-O column ranges, which let us retry only genuinely suspicious
     // readings instead of adding another OCR pass to every cell.
-    const first = await recognize(side, Boolean(!options.preferGrayscale), "10");
-    if (first.value && first.confidence >= 85) return first;
+    // Printed additional games have watermarks behind the digits. Preserve
+    // grayscale first for those cells; thresholding remains a retry. Number
+    // sheets keep the range-constrained threshold pass as their first read.
+    const first = await recognize(
+      side,
+      Boolean(options.allowedRange && !options.preferGrayscale),
+      "10",
+    );
+    if (first.value && first.confidence >= 85 &&
+      !(options.verifyShortRead && first.value < 10)) return first;
     // Retry only weak or unreadable cells. Readings that agree across render
     // modes can be accepted; conflicting plausible digits remain reviewable.
-    const retrySide = Math.min(side * 1.16, source.width * 0.095, source.height * 0.055);
+    const retrySide = Math.min(side * 1.28, source.width * 0.11, source.height * 0.075);
     const grayscaleRetry = await recognize(retrySide, false, "10", 0.003);
-    if (first.value && first.value === grayscaleRetry.value) {
+    if (first.value && first.value === grayscaleRetry.value &&
+      !(options.verifyShortRead && first.value < 10)) {
       return { value: first.value, confidence: Math.max(first.confidence, grayscaleRetry.confidence) };
     }
-    if (grayscaleRetry.value && grayscaleRetry.confidence >= 75) {
+    if (grayscaleRetry.value && grayscaleRetry.confidence >= 75 &&
+      !(options.verifyShortRead && grayscaleRetry.value < 10)) {
       return {
         ...grayscaleRetry,
         uncertain: Boolean(first.value && first.confidence >= 45 && first.value !== grayscaleRetry.value),
       };
     }
     const thresholdRetry = await recognize(retrySide, true, "13", 0.003);
-    return reconcileOcrReadings([first, grayscaleRetry, thresholdRetry]);
+    // Sparse additional forms have generous whitespace around each printed
+    // value. A single-word pass on the unmodified crop often recovers digits
+    // that thresholding loses behind the supplier's gray watermark. Keep this
+    // extra attempt exclusive to additional forms.
+    const wordRetry = options.aggressive
+      ? await recognize(retrySide, false, "8")
+      : undefined;
+    // A last isolated-character pass uses a slightly shifted crop. It is
+    // deliberately reserved for cells that the earlier passes could not
+    // settle, so additional sheets get more recovery power without slowing
+    // ordinary 5×5 or number-sheet imports.
+    const offsetRetry = await recognize(retrySide, true, "8", -0.003);
+    const readings = [first, grayscaleRetry, thresholdRetry, offsetRetry, wordRetry]
+      .filter((reading): reading is AssignedOcrCell => Boolean(reading));
+    const reconciled = reconcileOcrReadings(readings);
+    const matchingReads = readings
+      .filter((reading) => reading.value === reconciled.value).length;
+    return {
+      ...reconciled,
+      // A high-confidence leading digit can still be a truncated 17 -> 1.
+      // Confirm short values in all three render variants or leave them for
+      // the review dialog instead of silently importing the wrong ball.
+      uncertain: reconciled.uncertain || Boolean(
+        options.verifyShortRead && reconciled.value > 0 && reconciled.value < 10 && matchingReads < 3,
+      ),
+    };
   };
 
   const readTicketNumbers = async (
@@ -3091,8 +3613,16 @@ async function recognizeAnchoredSheetCards(
   };
 
   const regions = kind === "additional"
-    ? [0.16, 0.46, 0.755].flatMap((y) => [0.045, 0.535].map((x) => normalizeRect(x, y, 0.42, 0.204)))
-    : [0.262, 0.676].flatMap((y) => [0.045, 0.535].map((x) => normalizeRect(x, y, 0.42, 0.275)));
+    ? additionalSheetRowBands(additionalFormOrder)
+      .flatMap(({ y, height }) => [0.045, 0.535].map((x) => normalizeRect(x, y, 0.42, height)))
+    : kind === "line-loco"
+      // Pages 19–24 of the Loquito supplier scan place one 5×5-shaped
+      // Línea ticket on the left and one Loco ticket on the right. Their
+      // boxes share a consistent two-column template, unlike the six-game
+      // ADIY sheets handled by additionalSheetRowBands.
+      ? [normalizeRect(0.03, 0.344, 0.442, 0.603), normalizeRect(0.53, 0.344, 0.442, 0.603)]
+    : numberPatternSheetRectangles(source.width, source.height, detectedNumberGrids)
+      .map((rect) => normalizeRect(rect.x / source.width, rect.y / source.height, rect.width / source.width, rect.height / source.height));
   for (const [index, rect] of regions.entries()) {
     // Numeric cards use a fixed order. Additional forms can come from two
     // different six-game sheets, so read each card's caption before falling
@@ -3123,19 +3653,33 @@ async function recognizeAnchoredSheetCards(
     }
     const expectedName = kind === "additional"
       ? regionDefinition?.layout.name ?? additionalFormOrder?.[index]
-      : `Forma adicional #${numericIds[index]}`;
+      : kind === "line-loco"
+        ? index === 0 ? "Línea de 5 números" : "Llena el loco (11 números)"
+        : `Forma adicional #${numericIds[index]}`;
     const catalogDefinition = specialCardDefinitions.find((candidate) =>
       normalizeOcrLabel(candidate.layout.name) === normalizeOcrLabel(expectedName ?? ""),
     );
     const numberId = numericIds[index] as 1 | 3 | 5 | 9;
     const numberCells = kind === "number" ? numberPatternCellIndexes(numberId) : undefined;
+    const lineLocoDefinition: SpecialCardDefinition | undefined = kind === "line-loco"
+      ? index === 0
+        ? specialCardDefinitions.find((candidate) => candidate.layout.type === "linea-5")
+        : {
+            layout: createCardLayout("loco-11"),
+            // “LOCO AQUÍ” occupies the center cell as a label, not as a
+            // number. Keep its physical position in the 5×5 card and mark
+            // it free so the ten printed numbers are the winning condition.
+            rowLengths: [1, 5, 0, 1, 3],
+            freeIndexes: [6],
+          }
+      : undefined;
     const definition: SpecialCardDefinition | undefined = numberCells
       ? (() => {
           const cells = numberCells.map((cell) => ({ row: Math.floor(cell / 5), column: cell % 5 }));
           const rowLengths = Array.from({ length: 5 }, (_, row) => cells.filter((cell) => cell.row === row).length);
           return { layout: additionalLayout(`Forma ${numericIds[index]}`, cells), rowLengths };
         })()
-      : regionDefinition ?? catalogDefinition ?? await (async () => {
+      : lineLocoDefinition ?? regionDefinition ?? catalogDefinition ?? await (async () => {
       const labelRect = kind === "additional"
         ? { ...rect, y: rect.y - source.height * (index >= 4 ? 0.04 : 0.025), height: source.height * 0.052 }
         : normalizeRect(
@@ -3162,20 +3706,20 @@ async function recognizeAnchoredSheetCards(
     const activeCells = layout.cells
       .map((cell, cellIndex) => ({ ...cell, cellIndex }))
       .filter(({ cellIndex }) => !free.has(cellIndex));
-    const coordinates = kind === "additional" ? {
-      "Sonrisa": [[.30,.30],[.70,.30],[.10,.70],[.90,.70],[.30,.89],[.50,.89],[.69,.89]],
-      "Mini O": [[.29,.30],[.52,.30],[.72,.30],[.29,.51],[.72,.51],[.29,.70],[.52,.70],[.713,.70]],
-      "Perrito": [[.10,.29],[.30,.29],[.30,.53],[.68,.53],[.30,.72],[.52,.72],[.72,.72],[.30,.91],[.72,.91]],
-      "Cruz": [[.52,.10],[.10,.30],[.29,.30],[.52,.30],[.71,.30],[.90,.30],[.52,.71],[.52,.90]],
-      "Más": [[.5,.12],[.5,.32],[.10,.5],[.30,.5],[.70,.5],[.90,.5],[.5,.70],[.5,.90]],
-      "Martillo": [[.72,.10],[.52,.30],[.10,.5],[.30,.5],[.71,.5],[.10,.70],[.30,.70],[.90,.70]],
-    }[layout.name] ?? [] : layout.cells
+    const genericCoordinates = activeCells.map(({ row, column }) =>
+      additionalOcrCellCenter(layout.name, row, column, layout.rows, layout.columns),
+    );
+    const coordinates = kind === "additional"
+      ? additionalSheetCellCenters(layout.name) ?? genericCoordinates
+      : layout.cells
       .filter((_, cellIndex) => !free.has(cellIndex))
       .map((cell) => specialCellRelativePosition(cell.row, cell.column, layout.rows, layout.columns));
     const cellPositions: Array<[number, number]> = activeCells.map((_, index) =>
       (coordinates[index] as [number, number] | undefined) ?? [-1, -1],
     );
-    const batchedValues = await readTicketNumbers(rect, cellPositions);
+    const batchedValues = kind === "number"
+      ? activeCells.map(() => ({ value: 0, confidence: 0 }))
+      : await readTicketNumbers(rect, cellPositions);
     const uncertainCells = new Set<number>();
     // Number sheets print very large digits inside a full 5×5 grid. A narrow
     // crop cuts off the round strokes on 5/6/8/9 (e.g. 50 -> 00, 69 -> 09),
@@ -3188,17 +3732,18 @@ async function recognizeAnchoredSheetCards(
       if (x === undefined || y === undefined || x < 0 || y < 0) continue;
       const cell = activeCells[cellIndex];
       const batchedValue = batchedValues[cellIndex];
-      const minValue = cell.column * 15 + 1;
-      const maxValue = (cell.column + 1) * 15;
-      if (batchedValue.value > 0 && batchedValue.confidence >= 50 && (kind !== "number" || (batchedValue.value >= minValue && batchedValue.value <= maxValue))) {
+      // Number sheets require the complete two-digit value in every printed
+      // cell. Batch OCR can confidently return a clipped digit, so verify
+      // these cells individually even when the batch result looks plausible.
+      if (kind !== "number" && !shouldRetryBatchedCardCell(kind, batchedValue.value, batchedValue.confidence)) {
         matrix[cell.row][cell.column] = batchedValue.value;
         continue;
       }
       const bingoColumnRanges: [number, number][] = [[1, 15], [16, 30], [31, 45], [46, 60], [61, 75]];
       const reading = await readNumber(rect.x / source.width + x * rect.width / source.width,
         rect.y / source.height + y * rect.height / source.height, size, kind === "number"
-          ? { allowedRange: bingoColumnRanges[cell.column] }
-          : {});
+          ? { allowedRange: bingoColumnRanges[cell.column], verifyShortRead: true, cellSize: [rect.width / 5, rect.height / 5] }
+          : { verifyShortRead: true, aggressive: true });
       matrix[cell.row][cell.column] = reading.value;
       if (reading.value && (reading.confidence < 50 || reading.uncertain)) uncertainCells.add(cellIndex);
     }
@@ -3218,8 +3763,8 @@ async function recognizeAnchoredSheetCards(
           rect.y / source.height + y * rect.height / source.height,
           size,
           kind === "number"
-            ? { allowedRange: bingoColumnRanges[cell.column], preferGrayscale: true }
-            : { preferGrayscale: true },
+            ? { allowedRange: bingoColumnRanges[cell.column], preferGrayscale: true, cellSize: [rect.width / 5, rect.height / 5] }
+            : { preferGrayscale: true, aggressive: true },
         );
         const usedElsewhere = activeCells.some((other, otherIndex) =>
           otherIndex !== cellIndex && matrix[other.row][other.column] === retry.value,
@@ -3278,16 +3823,25 @@ async function recognizeSabrositoCards(
     tessedit_pageseg_mode: "10",
     preserve_interword_spaces: "1",
   });
+  let pageSegmentationMode = "10";
   for (const [cardIndex, rectangle] of rectangles.entries()) {
     const side = Math.max(
       24,
       Math.round(Math.min(rectangle.width * 0.23, rectangle.height * 0.46)),
     );
-    const values: number[] = [];
+    const candidatesByCell: number[][] = [];
     for (const [xRatio, yRatio] of ballPositions) {
       const centerX = rectangle.x + rectangle.width * xRatio;
       const centerY = rectangle.y + rectangle.height * yRatio;
-      const readBall = async (captureSide: number, threshold?: number) => {
+      const readBall = async (
+        captureSide: number,
+        threshold?: number,
+        segmentationMode = "10",
+      ) => {
+        if (pageSegmentationMode !== segmentationMode) {
+          await worker.setParameters({ tessedit_pageseg_mode: segmentationMode });
+          pageSegmentationMode = segmentationMode;
+        }
         const crop = makeCanvas(220, 220);
         if (!crop) return undefined;
         crop.context.drawImage(
@@ -3316,16 +3870,72 @@ async function recognizeSabrositoCards(
           .map(Number)
           .find((candidate) => candidate >= 1 && candidate <= 75);
       };
-      let value = await readBall(side);
-      if (value === undefined) {
-        value = await readBall(Math.round(side * 1.22), 175);
-      }
-      if (value === undefined) {
-        value = await readBall(Math.round(side * 1.22), 195);
-      }
-      if (value !== undefined) values.push(value);
+      const firstRead = await readBall(side);
+      candidatesByCell.push(firstRead === undefined ? [] : [firstRead]);
     }
-    if (values.length !== 5 || new Set(values).size !== 5) continue;
+    // A common scan error is reading two different balls as the same number
+    // (e.g. 32 as 30). Retry both cells in a collision, not only the later
+    // one: OCR may have mistaken either side of the pair. Keep the first read
+    // preferred, then search for a complete, distinct five-number reading.
+    const firstReadFrequency = new Map<number, number>();
+    for (const [index, candidates] of candidatesByCell.entries()) {
+      const value = candidates[0];
+      if (value !== undefined) firstReadFrequency.set(value, (firstReadFrequency.get(value) ?? 0) + 1);
+      if (value === undefined) candidatesByCell[index] = [];
+    }
+    for (const [index, candidates] of candidatesByCell.entries()) {
+      const firstRead = candidates[0];
+      if (firstRead !== undefined && (firstReadFrequency.get(firstRead) ?? 0) < 2) continue;
+      const centerX = rectangle.x + rectangle.width * ballPositions[index][0];
+      const centerY = rectangle.y + rectangle.height * ballPositions[index][1];
+      const readBall = async (captureSide: number, threshold?: number, mode = "10") => {
+        if (pageSegmentationMode !== mode) {
+          await worker.setParameters({ tessedit_pageseg_mode: mode });
+          pageSegmentationMode = mode;
+        }
+        const crop = makeCanvas(220, 220);
+        if (!crop) return undefined;
+        crop.context.drawImage(
+          source,
+          Math.max(0, Math.round(centerX - captureSide / 2)),
+          Math.max(0, Math.round(centerY - captureSide / 2)),
+          captureSide,
+          captureSide,
+          0,
+          0,
+          220,
+          220,
+        );
+        if (threshold !== undefined) {
+          binarizeNumbers(crop.canvas, crop.context, { luminance: threshold, chroma: 78 });
+        }
+        const result = await worker.recognize(crop.canvas, {}, { blocks: false, tsv: false, text: true });
+        return (result.data.text.match(/\d{1,2}/g) ?? [])
+          .map(Number)
+          .find((candidate) => candidate >= 1 && candidate <= 75);
+      };
+      const retryReads = [
+        () => readBall(Math.round(side * 1.22), undefined, "8"),
+        () => readBall(Math.round(side * 1.22), 175, "8"),
+        () => readBall(Math.round(side * 1.22), 195, "6"),
+        () => readBall(side, undefined, "6"),
+      ];
+      for (const retry of retryReads) {
+        const value = await retry();
+        if (value !== undefined && !candidates.includes(value)) candidates.push(value);
+      }
+    }
+    const selectDistinct = (index: number, selected: number[]): number[] | undefined => {
+      if (index === candidatesByCell.length) return selected;
+      for (const candidate of candidatesByCell[index]) {
+        if (selected.includes(candidate)) continue;
+        const result = selectDistinct(index + 1, [...selected, candidate]);
+        if (result) return result;
+      }
+      return undefined;
+    };
+    const values = selectDistinct(0, []);
+    if (!values || values.length !== 5) continue;
     detected.push({
       grid: values,
       x: rectangle.x + rectangle.width / 2,
@@ -3353,6 +3963,7 @@ async function runOcrCanvas(
     sabrositoSheet?: boolean;
     specialSheet?: boolean;
     recognizeImageHeading?: boolean;
+    pagePrintedNumber?: string;
   } = {},
 ) {
   const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -3369,15 +3980,37 @@ async function runOcrCanvas(
   }
   let fullPageTokens: PositionedNumber[] = [];
   let pageWideCards: BingoCard[] = [];
+  let headingSabrositoCards: BingoCard[] | undefined;
   let sabrositoSheet = Boolean(options.sabrositoSheet);
   let specialSheet = Boolean(options.specialSheet);
+  let additionalFormOrder: readonly string[] | null = null;
   let numberSheet = false;
+  // Shared with the classifier closure below; image-sheet OCR fills this in.
+  let ocrHeading = "";
+  let pagePrintedNumber = options.pagePrintedNumber?.trim() ?? "";
+  const withPrintedNumberFallback = (cards: BingoCard[]) => {
+    if (!pagePrintedNumber) return cards;
+    return cards.map((card) => card.printedNumber?.trim()
+      ? card
+      : { ...card, printedNumber: pagePrintedNumber });
+  };
+  const shouldSuppressSpecialCards = () => shouldSuppressFalseSpecialCards({
+    classicRectangleCount: rectangles.length,
+    compactRectangleCount: compactRectangles.length,
+    // Trust a full sheet title, an ordered multi-form masthead, or a
+    // source-PDF sheet marker. A lone OCR word such as "adicional" in a
+    // promotion is not enough to turn four regular B-I-N-G-O cards into a
+    // seven-number additional game.
+    explicitSpecialSheet: Boolean(
+      options.specialSheet || additionalFormOrder || sabrositoSheet || numberSheet ||
+      isDedicatedAdditionalSheetHeading(ocrHeading),
+    ),
+  });
   // Special sheets (Sabrosito, Números and additional games) are sparse and
   // often contain ten small forms. A full-page sparse OCR pass can recover all
   // of their numbers in one job; probing every mini-cell first causes hundreds
   // of serial OCR calls and makes the import appear frozen on page 1.
   if (options.forceFullPageOcr) {
-    let ocrHeading = "";
     // Classify a scanned page before running page-wide OCR. Explicitly titled
     // forms have fixed, sparse regions, so a full-page OCR pass both wastes
     // minutes and tends to merge unrelated values into false candidates.
@@ -3389,31 +4022,43 @@ async function runOcrCanvas(
         header.context.drawImage(canvas, 0, 0, canvas.width, header.canvas.height,
           0, 0, header.canvas.width, header.canvas.height);
         await worker.setParameters({
-          tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÁÉÍÓÚÜÑáéíóúüñ",
+          tessedit_char_whitelist: "#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÁÉÍÓÚÜÑáéíóúüñ",
           tessedit_pageseg_mode: "6",
           preserve_interword_spaces: "1",
         });
         const headingResult = await worker.recognize(header.canvas, {}, { blocks: false, tsv: false, text: true });
         ocrHeading = headingResult.data.text ?? "";
+        pagePrintedNumber ||= printedNumberFromOcrText(ocrHeading);
       }
       sabrositoSheet ||= isSabrositoSheetHeading(ocrHeading);
-      specialSheet ||= isExplicitSpecialSheetHeading(ocrHeading);
+      additionalFormOrder = additionalFormOrderForDedicatedHeading(ocrHeading);
+      specialSheet ||= isExplicitSpecialSheetHeading(ocrHeading) || Boolean(additionalFormOrder);
       numberSheet = isNumberPatternSheetHeading(ocrHeading);
+      if (shouldSuppressSpecialCards()) specialSheet = false;
+      if (isLineLocoTicketSheetHeading(ocrHeading, canvas.width, canvas.height)) {
+        return withPrintedNumberFallback(await recognizeAnchoredSheetCards(
+          canvas,
+          worker,
+          fileName,
+          pageNumber,
+          "line-loco",
+        ));
+      }
       if (numberSheet) {
-        return recognizeAnchoredSheetCards(canvas, worker, fileName, pageNumber, "number");
+        return withPrintedNumberFallback(await recognizeAnchoredSheetCards(canvas, worker, fileName, pageNumber, "number", null, rectangles));
       }
       if (specialSheet && !sabrositoSheet) {
-        return recognizeAnchoredSheetCards(
+        return withPrintedNumberFallback(await recognizeAnchoredSheetCards(
           canvas,
           worker,
           fileName,
           pageNumber,
           "additional",
-          additionalFormOrderForHeading(ocrHeading),
-        );
+          additionalFormOrder,
+        ));
       }
       if (sabrositoSheet) {
-        const cards = await recognizeSabrositoCards(
+        headingSabrositoCards = await recognizeSabrositoCards(
           canvas,
           sabrositoFallbackRectangles(canvas.width, canvas.height),
           worker,
@@ -3423,8 +4068,27 @@ async function runOcrCanvas(
         // Do not accept a one-ticket partial OCR result here: continue through
         // the page geometry pass to recover all ten, while keeping the page
         // classified as Sabrositos so generic shape OCR cannot mislabel them.
-        if (cards.length === 10) return cards;
+        if (headingSabrositoCards.length === 10) return withPrintedNumberFallback(headingSabrositoCards);
       }
+    }
+    // Normal scanned sheets usually contain four clearly framed 5×5 boards.
+    // Reading the whole page as sparse text is much slower and can combine
+    // nearby digits or clip a leading digit. Prefer one OCR pass per detected
+    // board on these unmistakable classic pages; if even one frame is missed,
+    // continue through the full-page path below as a recovery fallback.
+    if (!specialSheet && !sabrositoSheet && !numberSheet && rectangles.length >= 3) {
+      const framedCards = await recognizeDetectedGrids(
+        canvas,
+        rectangles,
+        worker,
+        fileName,
+        pageNumber,
+      );
+      const classicFramedCards = removeSabrositoCardsFromClassicSheets(
+        framedCards,
+        rectangles.length,
+      ).filter((card) => card.layout?.type === "classic-5x5");
+      if (classicFramedCards.length === rectangles.length) return withPrintedNumberFallback(classicFramedCards);
     }
     const pageResult = await worker.recognize(
       canvas,
@@ -3460,7 +4124,7 @@ async function runOcrCanvas(
         );
       }
       await worker.setParameters({
-        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÁÉÍÓÚÜÑáéíóúüñ",
+        tessedit_char_whitelist: "#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÁÉÍÓÚÜÑáéíóúüñ",
         tessedit_pageseg_mode: "6",
         preserve_interword_spaces: "1",
       });
@@ -3471,6 +4135,7 @@ async function runOcrCanvas(
           { blocks: false, tsv: false, text: true },
         );
         ocrHeading = headingResult.data.text ?? "";
+        pagePrintedNumber ||= printedNumberFromOcrText(ocrHeading);
       }
       await worker.setParameters({
         tessedit_char_whitelist: "0123456789",
@@ -3482,8 +4147,10 @@ async function runOcrCanvas(
     // with interrupted borders, the old fixed 2×5 fallback sampled five
     // unrelated cells and presented them as valid Sabrosito tickets.
     sabrositoSheet ||= isSabrositoSheetHeading(ocrHeading);
-    specialSheet ||= isExplicitSpecialSheetHeading(ocrHeading);
+    additionalFormOrder ??= additionalFormOrderForDedicatedHeading(ocrHeading);
+    specialSheet ||= isExplicitSpecialSheetHeading(ocrHeading) || Boolean(additionalFormOrder);
     numberSheet = isNumberPatternSheetHeading(ocrHeading);
+    if (shouldSuppressSpecialCards()) specialSheet = false;
     fullPageTokens = pageTokens;
     // The sparse pass can already recover a few compact cards, but it does
     // not by itself understand the row signatures of the six additional
@@ -3503,8 +4170,14 @@ async function runOcrCanvas(
         : [],
       pageSpecialCards,
     ), rectangles.length);
+    if (shouldSuppressSpecialCards()) {
+      // Four or more printed 5x5 boards are stronger evidence than a sparse
+      // shape accidentally assembled from unrelated OCR words on the page.
+      pageWideCards = pageWideCards.filter((card) => card.layout?.type === "classic-5x5");
+    }
     const sabrositoGeometryCandidate = shouldProbeSabrositoGeometryFallback({
       explicitHeading: sabrositoSheet,
+      explicitSpecialSheet: specialSheet || numberSheet,
       classicRectangleCount: rectangles.length,
       compactRectangleCount: compactRectangles.length,
     });
@@ -3512,10 +4185,10 @@ async function runOcrCanvas(
       hasCompletePageRead(pageWideCards, pageTokens.length) &&
       rectangles.length >= 2 &&
       !sabrositoGeometryCandidate
-    ) return removeSabrositoCardsFromClassicSheets(
+    ) return withPrintedNumberFallback(removeSabrositoCardsFromClassicSheets(
       pageWideCards,
       rectangles.length,
-    );
+    ));
   }
   // A scanned page with several regular 5×5 tickets is much faster to read
   // as one sparse-text image than by OCR'ing every ticket and then every
@@ -3536,7 +4209,19 @@ async function runOcrCanvas(
       [],
     );
     if (pageCards.length > 0) {
-      return removeSabrositoCardsFromClassicSheets(pageCards, rectangles.length);
+      const pageTypeCards = filterCardsForDetectedPageType(pageCards, {
+        classicRectangleCount: rectangles.length,
+        compactRectangleCount: 0,
+        explicitSpecialSheet: Boolean(
+          isDedicatedAdditionalSheetHeading(pageResult.data.text ?? "") ||
+          isSabrositoSheetHeading(pageResult.data.text ?? "") ||
+          isNumberPatternSheetHeading(pageResult.data.text ?? ""),
+        ),
+      });
+      return withPrintedNumberFallback(removeSabrositoCardsFromClassicSheets(
+        pageTypeCards,
+        rectangles.length,
+      ));
     }
   }
   let standardCards: BingoCard[] = [];
@@ -3597,11 +4282,12 @@ async function runOcrCanvas(
     // asking OCR to interpret the whole sheet as one 5×5 ticket.
     const sabrositoGeometryCandidate = shouldProbeSabrositoGeometryFallback({
       explicitHeading: sabrositoSheet,
+      explicitSpecialSheet: specialSheet || numberSheet,
       classicRectangleCount: rectangles.length,
       compactRectangleCount: compactRectangles.length,
     });
     const sabrositoCards = sabrositoGeometryCandidate
-      ? await recognizeSabrositoCards(
+      ? headingSabrositoCards ?? await recognizeSabrositoCards(
           canvas,
           sabrositoFallbackRectangles(canvas.width, canvas.height),
           worker,
@@ -3613,8 +4299,8 @@ async function runOcrCanvas(
       ? sabrositoCards
       : [];
     const specialRectangles = numberSheet
-      ? numberPatternSheetRectangles(canvas.width, canvas.height)
-      : additionalSheetRectangles(canvas.width, canvas.height, specialSheet);
+      ? numberPatternSheetRectangles(canvas.width, canvas.height, rectangles)
+      : additionalSheetRectangles(canvas.width, canvas.height, specialSheet, additionalFormOrder);
     const additionalCards = numberSheet || sabrositoSheet || sabrositoGeometryCandidate
       ? []
       : await recognizeSpecialSheetRegions(
@@ -3643,6 +4329,9 @@ async function runOcrCanvas(
           effectiveClassicGridCount(rectangles.length, compactRectangles.length),
         );
   }
+  if (shouldSuppressSpecialCards()) {
+    regionCards = regionCards.filter((card) => card.layout?.type === "classic-5x5");
+  }
   // Region OCR is substantially faster than a second full-page OCR pass.
   // Only run the page-wide pass when a detected region was not recovered (or
   // when the page has no card regions, as with sparse additional figures).
@@ -3662,10 +4351,10 @@ async function runOcrCanvas(
   // pass can assemble.  The caller sets this flag when the PDF text layer
   // identifies a special sheet (and image imports always use the same path).
   if (hasCompleteRegions && !options.forceFullPageOcr) {
-    return removeSabrositoCardsFromClassicSheets(
+    return withPrintedNumberFallback(removeSabrositoCardsFromClassicSheets(
       regionCards,
       effectiveClassicGridCount(rectangles.length, compactRectangles.length),
-    );
+    ));
   }
 
   const result = await worker.recognize(
@@ -3691,20 +4380,32 @@ async function runOcrCanvas(
         pageNumber,
       )
     : [];
-  const detectedCards = removeSabrositoCardsFromClassicSheets(mergeDetectedCards(
+  const mergedDetectedCards = removeSabrositoCardsFromClassicSheets(mergeDetectedCards(
     regionCards,
     specialCards,
     blockCards,
     tokenCards,
   ), effectiveClassicGridCount(rectangles.length, compactRectangles.length));
+  // The sparse token/block fallback can reconstruct familiar additional or
+  // number shapes from digits printed inside ordinary 5×5 cells. Apply the
+  // same page-type guard here as in the fast path, before returning *any* OCR
+  // candidate. If a regular sheet's grid OCR is incomplete, don't promote
+  // fragments of those boards into false special tickets.
+  const detectedCards = shouldSuppressSpecialCards()
+    ? mergedDetectedCards.filter((card) => card.layout?.type === "classic-5x5")
+    : mergedDetectedCards;
   if (detectedCards.length) {
-    return removeSabrositoCardsFromClassicSheets(
+    return withPrintedNumberFallback(removeSabrositoCardsFromClassicSheets(
       removeMisclassifiedClassicCards(detectedCards),
       effectiveClassicGridCount(rectangles.length, compactRectangles.length),
-    );
+    ));
   }
+  // With repeated 5×5 frames and no trustworthy grid read, returning a sparse
+  // token reconstruction would reintroduce the exact false classification
+  // this geometry guard prevents. Leave the page unimported for review instead.
+  if (shouldSuppressSpecialCards()) return [];
   const fallbackText = result.data.text ?? "";
-  return removeSabrositoCardsFromClassicSheets(cardsFromTokens(
+  return withPrintedNumberFallback(removeSabrositoCardsFromClassicSheets(cardsFromTokens(
     numberMatches(fallbackText).map((match, index) => ({
       value: Number(match[0]),
       x: index % 5,
@@ -3715,7 +4416,7 @@ async function runOcrCanvas(
     })),
     fileName,
     pageNumber,
-  ), effectiveClassicGridCount(rectangles.length, compactRectangles.length));
+  ), effectiveClassicGridCount(rectangles.length, compactRectangles.length)));
 }
 
 async function runOcr(
@@ -3728,12 +4429,14 @@ async function runOcr(
     sabrositoSheet?: boolean;
     specialSheet?: boolean;
     recognizeImageHeading?: boolean;
+    pagePrintedNumber?: string;
   } = {},
 ) {
   const baseViewport = pageProxy.getViewport({ scale: 1 });
-  const scale = Math.max(
-    1.1,
-    Math.min(1.5, 1400 / Math.max(baseViewport.width, baseViewport.height)),
+  const scale = pdfOcrRenderScale(
+    baseViewport.width,
+    baseViewport.height,
+    Boolean(options.forceFullPageOcr || options.specialSheet || options.sabrositoSheet),
   );
   const viewport = pageProxy.getViewport({ scale });
   const target = makeCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
@@ -3744,6 +4447,13 @@ async function runOcr(
     viewport,
   }).promise;
   return runOcrCanvas(target.canvas, worker, fileName, pageNumber, options);
+}
+
+export function pdfOcrRenderScale(width: number, height: number, highDetail = false) {
+  const longestSide = Math.max(width, height);
+  const maxRenderSide = highDetail ? 1800 : 1400;
+  const maxScale = highDetail ? 2 : 1.5;
+  return Math.max(1.1, Math.min(maxScale, maxRenderSide / longestSide));
 }
 
 export async function parseBingoPdf(
@@ -3794,6 +4504,7 @@ export async function parseBingoPdf(
           : [],
       );
       const expectedIdentifiers = identifiersFromTextItems(items);
+      const pagePrintedNumber = commonPrintedNumber(expectedIdentifiers);
       let pageCards: BingoCard[] = extractCardsFromTextItems(items, file.name, pageNumber);
       const specialMarker = hasAdditionalGameMarker(items);
       const expectedSpecial = expectedSpecialCardCount(items);
@@ -3810,6 +4521,7 @@ export async function parseBingoPdf(
         .join(" ")
         .match(/\b(?:tabla|cart[oó]n|ticket)\b/giu)?.length ?? 0;
       if (
+        specialMarker ||
         !pageCards.length ||
         expectedIdentifiers.length > pageCards.length ||
         tableMarkers > pageCards.length ||
@@ -3830,18 +4542,34 @@ export async function parseBingoPdf(
             file.name,
             pageNumber,
             {
-              forceFullPageOcr: specialMarker || items.length === 0 || underReadText,
+              // Some scanners embed a text layer containing only watermarks.
+              // Treat an empty card read with no extractable numbers as a
+              // scanned page, even when that watermark layer has many items,
+              // so visual frame detection can classify its Sabrositos.
+              forceFullPageOcr: shouldForceImagePageOcr({
+                hasTextItems: items.length > 0,
+                hasCards: pageCards.length > 0,
+                textNumberCount,
+                specialMarker,
+                underReadText,
+              }),
               sabrositoSheet: isSabrositoSheetHeading(items.map((item) => item.str).join(" ")),
               specialSheet: specialMarker,
               recognizeImageHeading: true,
+              pagePrintedNumber,
             },
           );
           // Keep classic 5×5 OCR cards as well: additional figures are often
           // printed on a 5×5-looking sheet and their identifying shape can be
           // lost if OCR output is filtered by layout type.
-          pageCards = removeMisclassifiedClassicCards(
-            mergeDetectedCards(pageCards, ocrCards),
-          );
+          pageCards = specialMarker
+            ? cardsForExplicitAdditionalSheet(pageCards, ocrCards)
+            : removeMisclassifiedClassicCards(mergeDetectedCards(pageCards, ocrCards));
+          if (specialMarker && pageCards.length < expectedSpecial) {
+            result.warnings.push(
+              `Página ${pageNumber}: se recuperaron ${pageCards.length} de ${expectedSpecial} juegos adicionales; revisa esta página antes de guardar.`,
+            );
+          }
         } catch (error) {
           result.warnings.push(
             `Página ${pageNumber}: el OCR no pudo completarse (${error instanceof Error ? error.message : "error desconocido"}).`,
@@ -3854,7 +4582,7 @@ export async function parseBingoPdf(
           `Página ${pageNumber}: no se encontró un cartón o juego adicional válido. Puedes corregirlo con “Ingreso manual”.`,
         );
       }
-      result.cards.push(...pageCards);
+      result.cards.push(...assignSourceCardIndexes(pageCards));
       page.cleanup();
       } catch (error) {
         result.warnings.push(
@@ -3948,7 +4676,7 @@ export async function parseBingoImage(
       ? []
       : ["No se detectó un cartón en la imagen. Comprueba que esté enfocada y completa."];
     onProgress({ page: 1, pages: 1, stage: "Validando", percent: 100 });
-    return { cards, pages: 1, warnings };
+    return { cards: assignSourceCardIndexes(cards), pages: 1, warnings };
   } finally {
     await worker.terminate().catch(() => undefined);
   }

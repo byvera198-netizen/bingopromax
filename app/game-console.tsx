@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Award,
+  Ban,
   BookOpen,
   Check,
   ChevronRight,
@@ -51,16 +52,22 @@ import {
   COMPACT_CARD_PATTERN,
   DEFAULT_PATTERN,
   additionalPatternForCard,
+  cardValueAtLayoutCell,
   cardContentSignature,
   deduplicateBingoCards,
   cardProgress,
   cardLayoutFor,
   createCardLayout,
+  createPatternCardLayout,
   formatDuration,
   isClassicCard,
+  isNumberPatternCard,
   normalizeBingoPattern,
   normalizePatternCategory,
+  liveTrackingPatternsForCard,
+  manualAdditionalPatternCatalog,
   patternsForCard,
+  selectLiveTrackingCards,
   defaultPatternPlayTargets,
   validateBingoCard,
   winningPatternsForCard,
@@ -68,6 +75,7 @@ import {
   type PatternPlayTarget,
   type AccessState,
   type BingoCard,
+  type CardStatus,
   type CardLayout,
   type CardType,
   type BingoPattern,
@@ -82,9 +90,19 @@ import { authorizationHeaders, supabase } from "@/lib/supabase-client";
 
 type View = "dashboard" | "cards" | "patterns" | "reports" | "memberships";
 type Toast = { id: string; tone: "success" | "warning" | "error"; message: string };
-type PatternFilter = "all" | "cartones" | "numeros" | "adicionales" | "sabrositos";
+type PatternFilter = "all" | "cartones" | "numeros" | "adicionales" | "sabrositos" | "inhabilitados";
 type CardFilter = "all" | "5x5" | "sabrositos" | "numeros" | "adicionales";
-type PageSelectionDraft = { id: string; file: File; kind: BingoSourceKind; pageCount: number; selectedPages: number[] };
+type MembershipFilter = "all" | "active" | "inactive";
+type MembershipEditDraft = {
+  name: string;
+  plan: Membership["plan"];
+  receiptNumber: string;
+  phone: string;
+  contactChannel: "email" | "whatsapp";
+  expiresAt: string;
+  renewalNotificationsEnabled: boolean;
+};
+type PageSelectionDraft = { id: string; file: File; kind: BingoSourceKind; pageCount: number; selectedPages: number[]; sellerName: string; distributorName: string };
 const ACCENT_THEMES = [
   { id: "lime", label: "Lima neón", color: "#d7ff3f" },
   { id: "cyan", label: "Cian eléctrico", color: "#35f2ff" },
@@ -135,16 +153,26 @@ function readTemporaryCards(storageKey: string): BingoCard[] {
       ) return [];
       return [{
         ...card,
+        printedNumber: typeof card.printedNumber === "string" ? card.printedNumber : "",
         serial: card.serial ?? "",
         sourceFile: card.sourceFile ?? "Importación temporal",
         sourcePage: card.sourcePage ?? 0,
-        status: card.status === "void" ? "void" : "active",
+        sourceCardIndex: Math.max(0, Math.round(Number(card.sourceCardIndex ?? 0))),
+        status: card.status === "void" ? "void" : card.status === "inactive" ? "inactive" : "active",
         layout: cardLayoutFor(card as BingoCard),
       } as BingoCard];
     });
   } catch {
     return [];
   }
+}
+
+function cardNumberLabel(card: Pick<BingoCard, "number" | "printedNumber">) {
+  const printed = card.printedNumber?.trim();
+  if (!printed) return `#${card.number}`;
+  return printed.startsWith("#") || /^[A-Za-z]/.test(printed)
+    ? printed
+    : `#${printed}`;
 }
 
 const CARD_TYPE_OPTIONS: Array<{ value: CardType; label: string }> = [
@@ -165,6 +193,23 @@ const CARD_TYPE_OPTIONS: Array<{ value: CardType; label: string }> = [
   { value: "bomba-8", label: "Bomba (8 números)" },
   { value: "custom", label: "Estructura personalizada" },
 ];
+
+type CardEditorSelection = CardType | `pattern:${string}`;
+const CARD_EDITOR_PATTERN_OPTIONS = BUILTIN_PATTERNS
+  .filter((pattern) => pattern.category === "Juegos adicionales" || pattern.category === "Números")
+  .sort((a, b) => a.name.localeCompare(b.name, "es"));
+function cardEditorSelection(card: BingoCard): CardEditorSelection {
+  const layout = cardLayoutFor(card);
+  if (layout.type !== "custom") return layout.type;
+  const normalize = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es").replace(/[^a-z0-9]+/g, "");
+  const indexes = layout.cells.map((cell) => cell.row * layout.columns + cell.column).sort((a, b) => a - b);
+  const match = CARD_EDITOR_PATTERN_OPTIONS.find((pattern) => {
+    const patternIndexes = [...pattern.cells].sort((a, b) => a - b);
+    return normalize(pattern.name) === normalize(layout.name) ||
+      (patternIndexes.length === indexes.length && patternIndexes.every((index, position) => index === indexes[position]));
+  });
+  return match ? `pattern:${match.id}` : "custom";
+}
 
 type CardEditorMode = "import" | "saved";
 
@@ -214,6 +259,12 @@ function cardGridForLayout(canvas: number[], layout: CardLayout) {
   return layout.cells.map((cell) => canvas[cell.row * 5 + cell.column] ?? 0);
 }
 
+function focusFirstCardNumber(gridId: string) {
+  window.requestAnimationFrame(() => {
+    document.getElementById(gridId)?.querySelector<HTMLInputElement>('input:not(:disabled)')?.focus();
+  });
+}
+
 function deviceId() {
   const key = "bingo-device-id";
   let id = localStorage.getItem(key);
@@ -222,16 +273,6 @@ function deviceId() {
     localStorage.setItem(key, id);
   }
   return id;
-}
-
-function createDemoState(): AppState {
-  const now = new Date().toISOString();
-  const pattern = DEFAULT_PATTERN;
-  return {
-    game: { id: "demo", name: "Partida demo", date: now.slice(0, 10), prize: "Demostración", status: "ready", notes: "", activePatternId: pattern.id, activePatternName: pattern.name, activePatternCells: pattern.cells, autoPause: true, startedAt: null, createdAt: now, updatedAt: now },
-    cards: [], draws: [], winners: [], customPatterns: [], disabledPatternIds: [], deletedPatternIds: [], patternTargets: {}, files: [],
-    access: { allowed: true, role: "member", email: "demo@bingocontrol.local", reason: "Modo demostración: máximo 20 bolillas." }, memberships: [],
-  };
 }
 
 async function api<T>(body: Record<string, unknown>): Promise<T> {
@@ -319,7 +360,7 @@ function BingoGrid({
                 className={`bingo-cell target ${marked ? "marked" : ""}`}
                 disabled
                 key={`${index}-${value}`}
-                style={compact ? { fontSize: "16px", fontWeight: 750, lineHeight: 1 } : undefined}
+                style={compact ? { fontSize: "clamp(16px, 7.2cqw, 25px)", fontWeight: 750, lineHeight: 1 } : undefined}
                 type="button"
               >
                 {value}
@@ -337,7 +378,7 @@ function BingoGrid({
         style={{ gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))` }}
       >
         {layout.cells.map((cell, index) => {
-          const value = grid?.[index] ?? 0;
+          const value = grid ? cardValueAtLayoutCell(grid, layout, index) : 0;
           const marked = Boolean(called?.has(value));
           const target = Boolean(pattern?.cells.includes(index) || selected.includes(index));
           return (
@@ -350,7 +391,7 @@ function BingoGrid({
               style={{
                 gridColumn: cell.column + 1,
                 gridRow: cell.row + 1,
-                ...(compact ? { fontSize: "16px", fontWeight: 750, lineHeight: 1 } : {}),
+                ...(compact ? { fontSize: "clamp(16px, 7.2cqw, 25px)", fontWeight: 750, lineHeight: 1 } : {}),
               }}
               type="button"
             >
@@ -375,7 +416,7 @@ function BingoGrid({
             disabled={!editable}
             key={index}
             onClick={() => onCellClick?.(index)}
-            style={compact ? { fontSize: isFree ? "9px" : "16px", fontWeight: 750, lineHeight: 1 } : undefined}
+            style={compact ? { fontSize: isFree ? "clamp(11px, 4.2cqw, 15px)" : "clamp(16px, 7.2cqw, 25px)", fontWeight: 750, lineHeight: 1 } : undefined}
             type="button"
             aria-label={editable ? `Casilla ${index + 1}` : isFree ? "Casilla libre" : `Número ${value}`}
           >
@@ -421,6 +462,8 @@ function CardPreview({
   patterns,
   precomputedNearest,
   wins = [],
+  selected = false,
+  onSelect,
   onToggleStatus,
   onDelete,
   onEdit,
@@ -433,6 +476,8 @@ function CardPreview({
   patterns: BingoPattern[];
   precomputedNearest?: ReturnType<typeof nearestPatternForCard>;
   wins?: Winner[];
+  selected?: boolean;
+  onSelect?: (cardId: string) => void;
   onToggleStatus?: (card: BingoCard) => void;
   onDelete?: (card: BingoCard) => void;
   onEdit?: (card: BingoCard) => void;
@@ -442,15 +487,19 @@ function CardPreview({
 }) {
   const wonPatternIds = new Set(wins.map((winner) => winner.patternId));
   const nearest = precomputedNearest ?? nearestPatternForCard(card, called, patterns, wins);
+  const nearestIsNumberTen = /^(?:n[uú]mero\s*)?10$/i.test(nearest.pattern.name.trim());
   return (
-    <article className={`ticket ${card.status === "void" ? "ticket-void" : ""}`}>
+    <article className={`ticket ${card.status === "void" ? "ticket-void" : card.status === "inactive" ? "ticket-inactive" : ""} ${selected ? "ticket-selected" : ""}`}>
       <header>
         <div>
+          <small className="ticket-origin" title={card.sourceFile || "Ingreso manual"}>{card.sourceFile || "Ingreso manual"}</small>
+          {(card.sourceSeller || card.sourceDistributor) && <small className="ticket-origin-meta">{[card.sourceSeller && `Vendedor: ${card.sourceSeller}`, card.sourceDistributor && `Distribuidor: ${card.sourceDistributor}`].filter(Boolean).join(" · ")}</small>}
           <span>Número del cartón</span>
-          <strong className="ticket-number" title={card.number}>#{card.number}</strong>
-          <small className="ticket-page">{card.sourcePage ? `Página ${card.sourcePage}` : "Página no indicada"}</small>
+          <strong className="ticket-number" title={`ID interno: ${card.number}`}>{cardNumberLabel(card)}</strong>
+          <small className="ticket-page">{card.sourcePage ? `Pág. ${card.sourcePage}` : "Sin página"}{card.sourceCardIndex ? ` · C${card.sourceCardIndex}` : ""}</small>
         </div>
         <div className="ticket-actions">
+          {onSelect && <label className="ticket-select" title={`Seleccionar cartón ${card.number}`}><input aria-label={`Seleccionar cartón ${card.number}`} checked={selected} onChange={() => onSelect(card.id)} type="checkbox" /><span>Seleccionar</span></label>}
           {onEdit && (
             <button className="icon-button small" title="Editar cartón" type="button" onClick={() => onEdit(card)}>
               <PencilLine size={15} />
@@ -475,7 +524,7 @@ function CardPreview({
       )}
       <BingoGrid
         grid={card.grid}
-        layout={card.layout}
+        layout={cardLayoutFor(card)}
         called={showCalled ? called : new Set<number>()}
         pattern={showPattern ? nearest.pattern : undefined}
         compact
@@ -483,7 +532,7 @@ function CardPreview({
       />
       <div className="ticket-next-pattern">
         <span>{wonPatternIds.size ? "Siguiente" : "Más cerca"}</span>
-        <b>{nearest.pattern.name}</b>
+        <b className={nearestIsNumberTen ? "ticket-next-pattern-number-10" : undefined}>{nearest.pattern.name}</b>
       </div>
       <div className="ticket-progress">
         <span><i style={{ width: `${Math.round(nearest.progress.progress * 100)}%` }} /></span>
@@ -491,9 +540,10 @@ function CardPreview({
       </div>
       <footer>
         <span>{card.sourceFile}</span>
-        <span>{card.sourcePage ? `Pág. ${card.sourcePage}` : "Manual"}</span>
+        <span>{card.sourcePage ? `Pág. ${card.sourcePage}${card.sourceCardIndex ? ` · C${card.sourceCardIndex}` : ""}` : "Manual"}</span>
       </footer>
       {card.status === "void" && <div className="void-stamp">ANULADO</div>}
+      {card.status === "inactive" && <div className="inactive-stamp">INHABILITADO</div>}
     </article>
   );
 }
@@ -564,10 +614,12 @@ export default function GameConsole() {
   const [patternOpen, setPatternOpen] = useState(false);
   const [gameOpen, setGameOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [newGamePromptOpen, setNewGamePromptOpen] = useState(false);
+  const [creatingNewGame, setCreatingNewGame] = useState(false);
   const [winnerModal, setWinnerModal] = useState<Winner[]>([]);
   const [search, setSearch] = useState("");
   const [cardFilter, setCardFilter] = useState<CardFilter>("all");
-  const [cardsLimit, setCardsLimit] = useState(12);
+  const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     typeof window !== "undefined" && localStorage.getItem("bingo-theme") === "light" ? "light" : "dark",
@@ -595,9 +647,18 @@ export default function GameConsole() {
   const [syncProMaxPatterns, setSyncProMaxPatterns] = useState(true);
   const [cardEditorMode, setCardEditorMode] = useState<CardEditorMode>("saved");
   const [cardDraft, setCardDraft] = useState<BingoCard | null>(null);
+  const [editingCardShape, setEditingCardShape] = useState(false);
   const [manualNumber, setManualNumber] = useState("");
   const [manualSerial, setManualSerial] = useState("");
+  const [manualSourceFile, setManualSourceFile] = useState("");
+  const [manualSourcePage, setManualSourcePage] = useState("");
   const [manualGrid, setManualGrid] = useState(initialGrid);
+  const [manualCardKind, setManualCardKind] = useState<"classic" | "additional" | "numbers">("classic");
+  const [manualAdditionalPatternId, setManualAdditionalPatternId] = useState("");
+  const [manualNumberPatternId, setManualNumberPatternId] = useState("");
+  const [manualFreeName, setManualFreeName] = useState("");
+  const [manualFreeCells, setManualFreeCells] = useState<number[]>([]);
+  const [manualDesigning, setManualDesigning] = useState(false);
   const [patternName, setPatternName] = useState("");
   const [patternDescription, setPatternDescription] = useState("");
   const [patternCells, setPatternCells] = useState<number[]>([10, 11, 12, 13, 14]);
@@ -606,12 +667,23 @@ export default function GameConsole() {
   const [selectedPatternIds, setSelectedPatternIds] = useState<string[]>([]);
   const [patternFilter, setPatternFilter] = useState<PatternFilter>("all");
   const [patternLimit, setPatternLimit] = useState(60);
+  const [publishingPatternDefaults, setPublishingPatternDefaults] = useState(false);
   const [gameDraft, setGameDraft] = useState({ name: "", date: "", prize: "", notes: "" });
   const [membershipName, setMembershipName] = useState("");
   const [membershipPlan, setMembershipPlan] = useState<Membership["plan"]>("monthly");
   const [membershipReceipt, setMembershipReceipt] = useState("");
+  const [membershipProofFile, setMembershipProofFile] = useState<File | null>(null);
+  const [membershipComposerOpened, setMembershipComposerOpened] = useState(false);
+  const [membershipProofSent, setMembershipProofSent] = useState(false);
+  const [membershipRetry, setMembershipRetry] = useState(false);
+  const [membershipRequestError, setMembershipRequestError] = useState("");
+  const [membershipRequestBusy, setMembershipRequestBusy] = useState(false);
   const [membershipPhone, setMembershipPhone] = useState("");
-  const [membershipChannel, setMembershipChannel] = useState<"email" | "whatsapp">("email");
+  const [membershipChannel, setMembershipChannel] = useState<"email" | "whatsapp">("whatsapp");
+  const [membershipFilter, setMembershipFilter] = useState<MembershipFilter>("all");
+  const [editingMembership, setEditingMembership] = useState<Membership | null>(null);
+  const [membershipEditDraft, setMembershipEditDraft] = useState<MembershipEditDraft>({ name: "", plan: "monthly", receiptNumber: "", phone: "", contactChannel: "email", expiresAt: "", renewalNotificationsEnabled: true });
+  const [membershipEditBusy, setMembershipEditBusy] = useState(false);
   const [cardLayers, setCardLayers] = useState({ called: true, pattern: true, pending: true });
   const [temporaryCardsRevision, setTemporaryCardsRevision] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -622,6 +694,7 @@ export default function GameConsole() {
   const temporaryStorageKeyRef = useRef<string | null>(null);
   const refreshInFlightRef = useRef(false);
   const lastServerSnapshotRef = useRef<string | null>(null);
+  const sessionRef = useRef<Session | null>(null);
 
   const notify = useCallback((message: string, tone: Toast["tone"] = "success") => {
     const id = crypto.randomUUID();
@@ -640,15 +713,29 @@ export default function GameConsole() {
       setError("");
     }
     try {
-      const authorization = await authorizationHeaders();
-      const response = await fetch("/api/state", {
-        cache: "no-store",
-        headers: { "x-device-id": deviceId(), ...authorization },
-      });
+      // Reuse the session captured by Supabase's bootstrap/auth event. Calling
+      // getSession again here can wait behind a browser-wide auth lock held by
+      // another tab, leaving the app on the splash screen indefinitely.
+      const session = sessionRef.current;
+      const headers: Record<string, string> = { "x-device-id": deviceId() };
+      if (session) headers.Authorization = `Bearer ${session.access_token}`;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+      let response: Response;
+      try {
+        response = await fetch("/api/state", {
+          cache: "no-store",
+          headers,
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
       const payload = (await response.json()) as AppState & { error?: string; access?: AccessState };
       if (response.status === 403 && payload.access) {
         lastServerSnapshotRef.current = null;
         setAccess(payload.access);
+        setDemoMode(false);
         setState(null);
         return;
       }
@@ -689,6 +776,7 @@ export default function GameConsole() {
       temporaryCardsRef.current = new Map(temporaryCards.map((card) => [card.id, card]));
       setState({ ...payload, cards: [...payload.cards, ...temporaryCards] });
       setAccess(payload.access);
+      setDemoMode(Boolean(payload.access.membershipRequired));
       lastServerSnapshotRef.current = serverSnapshot;
       if (!silent) {
         setGameDraft({
@@ -699,11 +787,34 @@ export default function GameConsole() {
         });
       }
     } catch (caught) {
-      if (!silent) setError(caught instanceof Error ? caught.message : "No se pudo abrir la partida.");
+      if (!silent) {
+        setError(
+          caught instanceof DOMException && caught.name === "AbortError"
+            ? "El servidor tardó demasiado en responder. Revisa tu conexión y vuelve a intentar."
+            : caught instanceof Error ? caught.message : "No se pudo abrir la partida.",
+        );
+      }
     } finally {
       refreshInFlightRef.current = false;
       if (!silent) setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    const scrollPageWithArrowKeys = (event: KeyboardEvent) => {
+      if ((event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (
+        target.isContentEditable ||
+        target.closest('[contenteditable="true"], input, textarea, select, [role="textbox"]')
+      )) return;
+
+      event.preventDefault();
+      window.scrollBy({ top: event.key === "ArrowDown" ? 90 : -90, behavior: "smooth" });
+    };
+
+    window.addEventListener("keydown", scrollPageWithArrowKeys);
+    return () => window.removeEventListener("keydown", scrollPageWithArrowKeys);
   }, []);
 
   const temporaryStateGameId = state?.game.id;
@@ -811,39 +922,100 @@ export default function GameConsole() {
     setAuthMessage(authError ? authError.message : "Enlace enviado. Revisa ese mismo correo y ábrelo para entrar como desarrollador.");
   };
 
-  const requestMembership = async () => {
-    if (!access?.email || !membershipName.trim()) {
-      setError("Escribe tu nombre para enviar la solicitud.");
+  const openMembershipComposer = () => {
+    setMembershipRequestError("");
+    if (!access?.email) {
+      setMembershipRequestError("Inicia sesión con la cuenta que solicita la membresía.");
+      return;
+    }
+    if (!membershipName.trim()) {
+      setMembershipRequestError("Escribe tu nombre completo para continuar.");
       return;
     }
     if (!membershipReceipt.trim()) {
-      setError("Ingresa el número de comprobante de la transferencia.");
+      setMembershipRequestError("Ingresa el número del comprobante de depósito o transferencia.");
       return;
     }
+    if (!membershipProofFile) {
+      setMembershipRequestError("Adjunta el comprobante legible de depósito o transferencia (PDF, JPG o PNG).");
+      return;
+    }
+    const validProofType = ["application/pdf", "image/jpeg", "image/png"].includes(membershipProofFile.type)
+      || /\.(pdf|jpe?g|png)$/i.test(membershipProofFile.name);
+    if (!validProofType) {
+      setMembershipRequestError("El comprobante debe ser un archivo PDF, JPG o PNG.");
+      return;
+    }
+    if (membershipProofFile.size > 15 * 1024 * 1024) {
+      setMembershipRequestError("El comprobante no puede superar los 15 MB.");
+      return;
+    }
+    const planLabel = membershipPlan === "annual" ? "1 año ($80)" : membershipPlan === "six-months" ? "6 meses ($50)" : "1 mes ($10)";
+    const message = `Solicito activar mi cuenta de Bingo Control.\n\nNombre: ${membershipName.trim()}\nCorreo de la cuenta registrada: ${access.email}\nPlan: ${planLabel}\nNúmero de comprobante: ${membershipReceipt.trim()}\nArchivo de comprobante seleccionado: ${membershipProofFile.name}\nWhatsApp: ${membershipPhone.trim() || "No indicado"}\n\nAdjunto el comprobante legible de depósito o transferencia para que pueda ser verificado.`;
+    const destination = membershipChannel === "whatsapp"
+      ? `https://wa.me/${ADMIN_WHATSAPP}?text=${encodeURIComponent(message)}`
+      : `mailto:${ADMIN_EMAIL}?subject=${encodeURIComponent(`Solicitud de membresía Bingo Control - ${access.email}`)}&body=${encodeURIComponent(message)}`;
+    // Opening the composer only prepares the message: WhatsApp/email cannot
+    // attach the local file or tell us whether the user actually sent it.
+    // Keep the membership request unsubmitted until the user confirms below.
+    window.open(destination, "_blank", "noopener,noreferrer");
+    setMembershipComposerOpened(true);
+    setMembershipProofSent(false);
+  };
+
+  const requestMembership = async () => {
+    setMembershipRequestError("");
+    if (membershipRequestBusy) return;
+    if (!membershipComposerOpened || !membershipProofSent) {
+      setMembershipRequestError("Envía primero el comprobante por WhatsApp o correo y confirma el envío para registrar tu solicitud.");
+      return;
+    }
+    if (!access?.email || !membershipName.trim() || !membershipReceipt.trim() || !membershipProofFile) {
+      setMembershipRequestError("Completa tus datos y vuelve a seleccionar el comprobante que enviaste.");
+      return;
+    }
+    setMembershipRequestBusy(true);
     try {
-      const result = await api<{ adminEmail: string; subject: string }>({
+      await api({
         action: "requestMembership",
         email: access.email,
         name: membershipName.trim(),
         plan: membershipPlan,
         receiptNumber: membershipReceipt.trim(),
+        receiptFileName: membershipProofFile.name,
         contactChannel: membershipChannel,
         phone: membershipPhone.trim(),
       });
-      const planLabel = membershipPlan === "annual" ? "1 año ($80)" : membershipPlan === "six-months" ? "6 meses ($50)" : "1 mes ($10)";
-      const message = `Solicito activar mi cuenta de Bingo Control.\n\nNombre: ${membershipName.trim()}\nCorreo: ${access.email}\nPlan: ${planLabel}\nComprobante: ${membershipReceipt.trim()}\nWhatsApp: ${membershipPhone.trim() || "No indicado"}`;
-      if (membershipChannel === "whatsapp") {
-        window.open(`https://wa.me/${ADMIN_WHATSAPP}?text=${encodeURIComponent(message)}`, "_blank", "noopener,noreferrer");
-      } else {
-        window.open(`mailto:${result.adminEmail}?subject=${encodeURIComponent(result.subject)}&body=${encodeURIComponent(message)}`, "_self");
-      }
-      setAccess({ ...access, role: "pending", reason: "Solicitud enviada. Espera la aprobación del administrador." });
+      const updatedAccess: AccessState = {
+        ...access,
+        role: "member",
+        membershipRequired: true,
+        membershipStatus: "pending",
+        reason: "Comprobante enviado. Tu solicitud está en revisión del administrador.",
+        membership: access.membership ? {
+          ...access.membership,
+          status: "pending",
+          name: membershipName.trim(),
+          plan: membershipPlan,
+          receiptNumber: membershipReceipt.trim(),
+          contactChannel: membershipChannel,
+          phone: membershipPhone.trim(),
+        } : access.membership,
+      };
+      setAccess(updatedAccess);
+      setState((current) => current ? { ...current, access: updatedAccess } : current);
+      setMembershipProofFile(null);
+      setMembershipComposerOpened(false);
+      setMembershipProofSent(false);
+      setMembershipRetry(false);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "No se pudo enviar la solicitud.");
+      setMembershipRequestError(caught instanceof Error ? caught.message : "No se pudo registrar la solicitud. Inténtalo nuevamente.");
+    } finally {
+      setMembershipRequestBusy(false);
     }
   };
 
-  const manageMembership = async (membership: Membership, action: "approveMembership" | "rejectMembership" | "resetMembershipDevice") => {
+  const manageMembership = async (membership: Membership, action: "approveMembership" | "rejectMembership" | "resetMembershipDevice" | "suspendMembership" | "restoreMembership") => {
     try {
       const result = await api<{ email?: string; phone?: string; expiresAt?: string; activationCode?: string; contactChannel?: string }>({ action, membershipId: membership.id });
       await refresh(true);
@@ -853,17 +1025,50 @@ export default function GameConsole() {
         if (result.contactChannel === "whatsapp") window.open(`https://wa.me/${String(result.phone || "").replace(/\D/g, "") || ADMIN_WHATSAPP}?text=${encodeURIComponent(activationMessage)}`, "_blank", "noopener,noreferrer");
         else window.open(`mailto:${result.email}?subject=${encodeURIComponent("Cuenta activada - Bingo Control Pro")}&body=${encodeURIComponent(activationMessage)}`, "_self");
       }
-      notify(action === "approveMembership" ? "Usuario aprobado; correo de activación preparado." : action === "rejectMembership" ? "Solicitud rechazada." : "Dispositivo restablecido.");
+      notify(action === "approveMembership" ? "Usuario aprobado; correo de activación preparado." : action === "rejectMembership" ? "Solicitud rechazada." : action === "resetMembershipDevice" ? "Dispositivo restablecido." : action === "suspendMembership" ? "Cuenta suspendida; el acceso quedó bloqueado." : "Cuenta reactivada; se restauró su estado anterior.");
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudo actualizar el usuario.", "error");
     }
   };
 
-  const startDemo = () => {
-    setDemoMode(true);
-    setState(createDemoState());
-    setAccess(createDemoState().access);
-    setLoading(false);
+  const openMembershipEditor = (membership: Membership) => {
+    setEditingMembership(membership);
+    setMembershipEditDraft({
+      name: membership.name,
+      plan: membership.plan,
+      receiptNumber: membership.receiptNumber ?? "",
+      phone: membership.phone ?? "",
+      contactChannel: membership.contactChannel ?? "email",
+      expiresAt: membership.expiresAt ? membership.expiresAt.slice(0, 10) : "",
+      renewalNotificationsEnabled: membership.renewalNotificationsEnabled !== false,
+    });
+  };
+
+  const saveMembershipEdit = async () => {
+    if (!editingMembership || membershipEditBusy) return;
+    setMembershipEditBusy(true);
+    try {
+      await api({ action: "updateMembershipRecord", membershipId: editingMembership.id, ...membershipEditDraft });
+      await refresh(true);
+      setEditingMembership(null);
+      notify("Datos del usuario actualizados.");
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : "No se pudo actualizar el usuario.", "error");
+    } finally {
+      setMembershipEditBusy(false);
+    }
+  };
+
+  const deleteMembershipRecord = async (membership: Membership) => {
+    const confirmed = window.confirm(`Eliminar el registro de membresía de ${membership.email}? Se quitarán sus datos de acceso y avisos, pero no se borrará su cuenta de Google ni sus partidas. Al iniciar sesión podrá volver al modo demo.`);
+    if (!confirmed) return;
+    try {
+      await api({ action: "deleteMembershipRecord", membershipId: membership.id });
+      await refresh(true);
+      notify("Registro de membresía eliminado; la cuenta Google y las partidas se conservaron.");
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : "No se pudo eliminar el registro.", "error");
+    }
   };
 
   useEffect(() => {
@@ -879,8 +1084,13 @@ export default function GameConsole() {
         // A stale browser lock must not leave the application on the
         // verification screen forever; show the normal sign-in screen.
       }
+      sessionRef.current = session;
       setAuthUser(session?.user ?? null);
       setAuthReady(true);
+      const profileName = String(
+        session?.user.user_metadata?.full_name ?? session?.user.user_metadata?.name ?? "",
+      ).trim();
+      if (profileName) setMembershipName((current) => current || profileName);
       const recovery =
         window.location.hash.includes("type=invite") ||
         window.location.hash.includes("type=recovery") ||
@@ -892,7 +1102,12 @@ export default function GameConsole() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      sessionRef.current = session;
       setAuthUser(session?.user ?? null);
+      const profileName = String(
+        session?.user.user_metadata?.full_name ?? session?.user.user_metadata?.name ?? "",
+      ).trim();
+      if (profileName) setMembershipName((current) => current || profileName);
       if (event === "PASSWORD_RECOVERY") setAuthMode("update");
       if (session) void refresh();
       else {
@@ -942,14 +1157,39 @@ export default function GameConsole() {
     },
     [state?.customPatterns, state?.deletedPatternIds, state?.patternTargets],
   );
-  const patternBucket = useCallback((pattern: BingoPattern): Exclude<PatternFilter, "all"> => {
+  const manualAdditionalOptions = useMemo(
+    () => {
+      // Manual entry is a catalog/editor workflow, not a game activation
+      // workflow: always offer every built-in additional form and every
+      // custom additional form, even when it is disabled or hidden from the
+      // current game's active-pattern list.
+      return sortPatternsNaturally(manualAdditionalPatternCatalog(state?.customPatterns ?? []).map((pattern) => ({
+        ...pattern,
+        playOn: state?.patternTargets?.[pattern.id] ?? defaultPatternPlayTargets(pattern),
+      })));
+    },
+    [state?.customPatterns, state?.patternTargets],
+  );
+  const manualNumberOptions = useMemo(
+    () => sortPatternsNaturally(availablePatterns.filter((pattern) => {
+      const category = normalizePatternCategory(pattern).toLocaleLowerCase("es");
+      return (category === "números" || category === "numeros") && (pattern.playOn ?? defaultPatternPlayTargets(pattern)).includes("numbers");
+    })),
+    [availablePatterns],
+  );
+  const selectedManualAdditionalPattern = manualAdditionalOptions.find((pattern) => pattern.id === manualAdditionalPatternId);
+  const selectedManualNumberPattern = manualNumberOptions.find((pattern) => pattern.id === manualNumberPatternId);
+  const manualAdditionalCells = new Set(manualAdditionalPatternId === "free" ? manualFreeCells : selectedManualAdditionalPattern?.cells ?? []);
+  const manualNumberCells = new Set(selectedManualNumberPattern?.cells ?? []);
+  const manualEntryCells = manualCardKind === "additional" ? manualAdditionalCells : manualCardKind === "numbers" ? manualNumberCells : null;
+  const patternBucket = useCallback((pattern: BingoPattern): Exclude<PatternFilter, "all" | "inhabilitados"> => {
     const category = normalizePatternCategory(pattern).toLocaleLowerCase("es");
     if (pattern.id === COMPACT_CARD_PATTERN.id || category === "sabrositos") return "sabrositos";
     if (category === "números" || category === "numeros") return pattern.playOn?.includes("numbers") ? "numeros" : "cartones";
     if (category === "juegos adicionales") return "adicionales";
     return "cartones";
   }, []);
-  const patternMatchesFilter = useCallback((pattern: BingoPattern, filter: Exclude<PatternFilter, "all">) => {
+  const patternMatchesFilter = useCallback((pattern: BingoPattern, filter: Exclude<PatternFilter, "all" | "inhabilitados">) => {
     const category = normalizePatternCategory(pattern).toLocaleLowerCase("es");
     if (category === "números" || category === "numeros") {
       return filter === "numeros"
@@ -960,18 +1200,23 @@ export default function GameConsole() {
     }
     return patternBucket(pattern) === filter;
   }, [patternBucket]);
-  const filteredPatterns = useMemo(
-    () => patternFilter === "all"
-      ? availablePatterns
-      : availablePatterns.filter((pattern) => patternMatchesFilter(pattern, patternFilter)),
-    [availablePatterns, patternMatchesFilter, patternFilter],
-  );
   const allPatterns = useMemo(
     () => sortPatternsNaturally(availablePatterns.filter(
       (pattern) => !state?.disabledPatternIds.includes(pattern.id),
     )),
     [availablePatterns, state?.disabledPatternIds],
   );
+  const inactivePatterns = useMemo(
+    () => sortPatternsNaturally(availablePatterns.filter(
+      (pattern) => state?.disabledPatternIds.includes(pattern.id),
+    )),
+    [availablePatterns, state?.disabledPatternIds],
+  );
+  const filteredPatterns = useMemo(() => {
+    if (patternFilter === "inhabilitados") return inactivePatterns;
+    if (patternFilter === "all") return allPatterns;
+    return allPatterns.filter((pattern) => patternMatchesFilter(pattern, patternFilter));
+  }, [allPatterns, inactivePatterns, patternFilter, patternMatchesFilter]);
   const gamePatterns = allPatterns;
   const visiblePatterns = useMemo(() => filteredPatterns.slice(0, patternLimit), [filteredPatterns, patternLimit]);
   const winnersByCard = useMemo(() => {
@@ -1017,15 +1262,20 @@ export default function GameConsole() {
   );
   const dashboardCards = useMemo(() => {
     if (!state || view !== "dashboard") return [];
-    return state.cards
+    const rankedCards = state.cards
       .filter((card) => card.status === "active")
-      .map((card, index) => {
+      .flatMap((card, index) => {
+        // The live panel also shows special tickets whose optional pattern is
+        // disabled, using their own completion shape as a tracking fallback.
+        // Winner validation continues to use patternsForCard independently.
+        const trackingPatterns = liveTrackingPatternsForCard(card, allPatterns);
+        if (!trackingPatterns.length) return [];
         const wins = winnersByCard.get(card.id) ?? [];
-        const nearest = nearestPatternForCard(card, called, allPatterns, wins);
-        return { card, index, wins, nearest, progress: nearest.progress.progress };
+        const nearest = nearestPatternForCard(card, called, trackingPatterns, wins);
+        return [{ card, index, wins, nearest, progress: nearest.progress.progress }];
       })
-      .sort((a, b) => b.progress - a.progress || a.index - b.index)
-      .slice(0, 4);
+      .sort((a, b) => Number(b.wins.length > 0) - Number(a.wins.length > 0) || b.progress - a.progress || a.index - b.index);
+    return selectLiveTrackingCards(rankedCards);
   }, [allPatterns, called, state?.cards, view, winnersByCard]);
   const lastDraw = state?.draws[state.draws.length - 1];
 
@@ -1052,12 +1302,10 @@ export default function GameConsole() {
   const registerBall = useCallback(
     async (rawNumber: string | number) => {
       if (!state || !game) return;
-      if (demoMode && state.draws.length >= 20) {
-        notify("La demostración permite un máximo de 20 bolillas.", "warning");
-        setDemoMode(false);
-        setState(null);
-        setAccess(null);
-        setAuthMessage("Terminó tu demostración. Regístrate con tu correo personal para solicitar una membresía.");
+      const demoLimit = state.access.demoDrawLimit ?? 10;
+      const demoUsed = state.access.demoDrawsUsed ?? state.draws.length;
+      if (demoMode && demoUsed >= demoLimit) {
+        notify("Llegaste al límite de 10 bolillas de esta jugada. Puedes seguir usando la aplicación; solicita una membresía para continuar registrando bolillas.", "warning");
         return;
       }
       const number = Number(rawNumber);
@@ -1075,7 +1323,9 @@ export default function GameConsole() {
       }
       try {
         const result = demoMode
-          ? { draw: { id: crypto.randomUUID(), number, drawnAt: new Date().toISOString() } }
+          ? authUser
+            ? await api<{ draw: Draw; drawsUsed: number; remaining: number }>({ action: "saveDemoDraw", gameId: game.id, number })
+            : { draw: { id: crypto.randomUUID(), number, drawnAt: new Date().toISOString() } }
           : await api<{ draw: Draw }>({ action: "saveDraw", gameId: game.id, number });
         const nextCalled = new Set(called);
         nextCalled.add(number);
@@ -1103,6 +1353,7 @@ export default function GameConsole() {
             ? {
                 ...current,
                 draws: [...current.draws, result.draw],
+                access: demoMode ? { ...current.access, demoDrawsUsed: "drawsUsed" in result ? result.drawsUsed : demoUsed + 1 } : current.access,
                 winners: [...detected, ...current.winners],
                 game: {
                   ...current.game,
@@ -1118,11 +1369,14 @@ export default function GameConsole() {
           if (!demoMode) await api({ action: "recordWinners", gameId: game.id, winners: detected, autoPause: game.autoPause });
           setWinnerModal(detected);
         }
+        if (demoMode && demoUsed + 1 >= demoLimit) {
+          notify("Terminaste las 10 bolillas demo de esta jugada. Puedes cargar cartones y editar patrones; solicita una membresía para seguir registrando bolillas.", "warning");
+        }
       } catch (caught) {
         notify(caught instanceof Error ? caught.message : "No se pudo registrar la bolilla.", "error");
       }
     },
-    [allPatterns, called, demoMode, game, notify, playTone, state],
+    [allPatterns, authUser, called, demoMode, game, notify, playTone, state],
   );
 
   const undoLastDraw = async () => {
@@ -1227,16 +1481,110 @@ export default function GameConsole() {
   const deleteCard = async (card: BingoCard) => {
     if (!state || !window.confirm(`¿Eliminar definitivamente el cartón #${card.number} de esta partida?`)) return;
     try {
-      temporaryCardsRef.current.delete(card.id);
-      markTemporaryCardsChanged();
-      setState({
-        ...state,
-        cards: state.cards.filter((item) => item.id !== card.id),
-        winners: state.winners.filter((winner) => winner.cardId !== card.id),
-      });
+      await removeCardsByIds([card.id]);
       notify(`Cartón #${card.number} eliminado.`, "warning");
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudo eliminar el cartón.", "error");
+    }
+  };
+
+  const removeCardsByIds = async (cardIds: string[]) => {
+    if (!state || !cardIds.length) return 0;
+    const ids = new Set(cardIds);
+    const cardsToRemove = state.cards.filter((card) => ids.has(card.id));
+    if (!cardsToRemove.length) return 0;
+    const temporaryIds = cardsToRemove
+      .filter((card) => temporaryCardsRef.current.has(card.id))
+      .map((card) => card.id);
+    const savedIds = cardsToRemove
+      .filter((card) => !temporaryCardsRef.current.has(card.id))
+      .map((card) => card.id);
+    if (savedIds.length) {
+      await api({ action: "deleteCards", gameId: state.game.id, cardIds: savedIds });
+    }
+    temporaryIds.forEach((id) => temporaryCardsRef.current.delete(id));
+    if (temporaryIds.length) markTemporaryCardsChanged();
+    setState((current) => current ? {
+      ...current,
+      cards: current.cards.filter((card) => !ids.has(card.id)),
+      winners: current.winners.filter((winner) => !ids.has(winner.cardId)),
+    } : current);
+    setSelectedCardIds((current) => current.filter((id) => !ids.has(id)));
+    return cardsToRemove.length;
+  };
+
+  const toggleSelectedCard = (cardId: string) => {
+    setSelectedCardIds((current) => current.includes(cardId)
+      ? current.filter((id) => id !== cardId)
+      : [...current, cardId]);
+  };
+
+  const toggleAllFilteredCards = () => {
+    const filteredIds = filteredCards.map(({ card }) => card.id);
+    if (!filteredIds.length) return;
+    const allFilteredSelected = filteredIds.every((id) => selectedCardIds.includes(id));
+    setSelectedCardIds((current) => allFilteredSelected
+      ? current.filter((id) => !filteredIds.includes(id))
+      : [...new Set([...current, ...filteredIds])]);
+  };
+
+  const deleteSelectedCards = async () => {
+    if (!state || access?.role !== "admin") return;
+    const selected = state.cards.filter((card) => selectedCardIds.includes(card.id));
+    if (!selected.length) {
+      setSelectedCardIds([]);
+      notify("No hay cartones seleccionados para eliminar.", "warning");
+      return;
+    }
+    if (!window.confirm(`¿Eliminar definitivamente los ${selected.length} cartones seleccionados de esta partida? Esta acción no se puede deshacer.`)) return;
+    try {
+      const deleted = await removeCardsByIds(selected.map((card) => card.id));
+      notify(`${deleted} cartones seleccionados eliminados de esta partida.`, "warning");
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : "No se pudieron eliminar los cartones seleccionados.", "error");
+    }
+  };
+
+  const setSelectedCardsStatus = async (status: CardStatus) => {
+    if (!state || access?.role !== "admin") return;
+    const selected = state.cards.filter((card) => selectedCardIds.includes(card.id));
+    if (!selected.length) {
+      setSelectedCardIds([]);
+      notify("No hay cartones seleccionados para actualizar.", "warning");
+      return;
+    }
+    const actionLabel = status === "inactive" ? "inhabilitar temporalmente" : status === "void" ? "anular" : "reactivar";
+    const stateLabel = status === "inactive" ? "inhabilitados" : status === "void" ? "anulados" : "reactivados";
+    const detail = status === "inactive"
+      ? "Se conservarán en la partida y podrás reactivarlos después."
+      : status === "void"
+        ? "Se conservarán como anulados; no participarán en la jugada y podrás reactivarlos o eliminarlos después."
+        : "Volverán a participar en la jugada.";
+    if (!window.confirm(`¿${actionLabel.charAt(0).toUpperCase()}${actionLabel.slice(1)} ${selected.length} cartones seleccionados? ${detail}`)) return;
+
+    const ids = new Set(selected.map((card) => card.id));
+    const temporaryIds = selected.filter((card) => temporaryCardsRef.current.has(card.id) && card.status !== status).map((card) => card.id);
+    const savedIds = selected.filter((card) => !temporaryCardsRef.current.has(card.id) && card.status !== status).map((card) => card.id);
+    try {
+      if (savedIds.length) {
+        const result = await api<{ updated: number }>({ action: "updateCardStatusBulk", gameId: state.game.id, cardIds: savedIds, status });
+        if (result.updated !== savedIds.length) {
+          throw new Error(`Se actualizaron ${result.updated} de ${savedIds.length} cartones guardados. Actualiza la lista e inténtalo de nuevo.`);
+        }
+      }
+      for (const id of temporaryIds) {
+        const card = temporaryCardsRef.current.get(id);
+        if (card) temporaryCardsRef.current.set(id, { ...card, status });
+      }
+      if (temporaryIds.length) markTemporaryCardsChanged();
+      setState((current) => current ? {
+        ...current,
+        cards: current.cards.map((card) => ids.has(card.id) ? { ...card, status } : card),
+      } : current);
+      setSelectedCardIds((current) => current.filter((id) => !ids.has(id)));
+      notify(`${selected.length} cartones ${stateLabel}.`, status === "active" ? "success" : "warning");
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : "No se pudieron actualizar los cartones seleccionados.", "error");
     }
   };
 
@@ -1255,25 +1603,63 @@ export default function GameConsole() {
       }
     }
     const layout = cardLayoutFor(card);
+    setEditingCardShape(false);
     setCardEditorMode(mode);
     setCardDraft({ ...card, layout, grid: cardEditorCanvas(card) });
   };
 
-  const updateCardDraftType = (type: CardType) => {
+  const updateCardDraftType = (selection: CardEditorSelection) => {
     if (!cardDraft) return;
-    const previous = cardLayoutFor(cardDraft);
-    const layout = type === "custom"
-      ? (previous.type === "custom" ? previous : createCardLayout("custom", 5, 5))
-      : createCardLayout(type);
-    setCardDraft((current) => current ? { ...current, layout, grid: cardEditorCanvas(current) } : current);
+    setEditingCardShape(false);
+    setCardDraft((current) => {
+      if (!current) return current;
+      const previous = cardLayoutFor(current);
+      const previousCanvas = cardEditorCanvas(current);
+      if (selection.startsWith("pattern:")) {
+        const pattern = CARD_EDITOR_PATTERN_OPTIONS.find((candidate) => `pattern:${candidate.id}` === selection);
+        if (!pattern) return current;
+        const layout = createPatternCardLayout(pattern);
+        const values = previous.cells
+          .map((cell) => previousCanvas[cell.row * 5 + cell.column] ?? 0)
+          .filter((value) => value > 0);
+        const grid = Array.from({ length: 25 }, () => 0);
+        layout.cells.forEach((cell, index) => { grid[cell.row * 5 + cell.column] = values[index] ?? 0; });
+        return { ...current, layout, grid };
+      }
+      const type = selection as CardType;
+      const layout = type === "custom"
+        ? (previous.type === "custom" ? previous : createCardLayout("custom", 5, 5))
+        : createCardLayout(type);
+      return { ...current, layout: { ...layout, manualOverride: true }, grid: previousCanvas };
+    });
+  };
+
+  const toggleCardDraftShapeCell = (index: number) => {
+    setCardDraft((current) => {
+      if (!current) return current;
+      const layout = cardLayoutFor(current);
+      if (layout.type === "classic-5x5" || layout.rows !== 5 || layout.columns !== 5) return current;
+      const cells = layout.cells.map((cell) => cell.row * 5 + cell.column);
+      const removing = cells.includes(index);
+      const next = (removing ? cells.filter((cell) => cell !== index) : [...cells, index]).sort((a, b) => a - b);
+      if (!next.length) return current;
+      const grid = cardEditorCanvas(current);
+      if (removing) grid[index] = 0;
+      return {
+        ...current,
+        grid,
+        layout: { ...layout, type: "custom", manualOverride: true, freeForm: true, cells: next.map((cell) => ({ row: Math.floor(cell / 5), column: cell % 5 })) },
+      };
+    });
   };
 
   const saveCardEdit = async () => {
     if (!state || !cardDraft) return;
-    const layout = cardLayoutFor(cardDraft);
+    const layout = { ...(cardDraft.layout ?? cardLayoutFor(cardDraft)), manualOverride: true };
     const grid = cardGridForLayout(cardDraft.grid, layout);
     const number = cardDraft.number.trim();
     const errors = validateBingoCard({ grid, layout });
+    if (layout.type !== "classic-5x5" && !layout.name.trim()) errors.unshift("Asigna un nombre al juego adicional.");
     if (!number) errors.unshift("Asigna un número al cartón.");
     const updated = { ...cardDraft, number, grid, layout, reviewStatus: "ready" as const, reviewNotes: [] };
     if (cardEditorMode === "import") {
@@ -1311,7 +1697,10 @@ export default function GameConsole() {
       } else {
         await api({ action: "updateCard", gameId: state.game.id, card: updated });
       }
-      setState({ ...state, cards: state.cards.map((card) => card.id === updated.id ? updated : card) });
+      setState((current) => current ? {
+        ...current,
+        cards: current.cards.map((card) => card.id === updated.id ? updated : card),
+      } : current);
       setCardDraft(null);
       notify(`Cartón #${number} actualizado como ${layout.name}.`);
     } catch (caught) {
@@ -1328,15 +1717,8 @@ export default function GameConsole() {
     }
     if (!window.confirm(`¿Eliminar definitivamente los ${voided.length} cartones anulados?`)) return;
     try {
-      const ids = new Set(voided.map((card) => card.id));
-      ids.forEach((id) => temporaryCardsRef.current.delete(id));
-      markTemporaryCardsChanged();
-      setState({
-        ...state,
-        cards: state.cards.filter((card) => !ids.has(card.id)),
-        winners: state.winners.filter((winner) => !ids.has(winner.cardId)),
-      });
-      notify(`${voided.length} cartones anulados eliminados.`, "warning");
+      const deleted = await removeCardsByIds(voided.map((card) => card.id));
+      notify(`${deleted} cartones anulados eliminados.`, "warning");
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudieron eliminar los cartones anulados.", "error");
     }
@@ -1366,6 +1748,32 @@ export default function GameConsole() {
       );
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudo actualizar el patrón.", "error");
+    }
+  };
+
+  const publishPatternDefaults = async () => {
+    if (!state || access?.role !== "admin" || publishingPatternDefaults) return;
+    const enabledCount = availablePatterns.filter((pattern) => !state.disabledPatternIds.includes(pattern.id)).length;
+    if (!window.confirm(
+      `¿Establecer ${availablePatterns.length} patrones como predefinidos para todos los usuarios? ${enabledCount} quedarán habilitados. Los cambios personales de esta jugada no se alterarán.`,
+    )) return;
+    setPublishingPatternDefaults(true);
+    try {
+      const result = await api<{ count: number }>({
+        action: "publishPatternDefaults",
+        gameId: state.game.id,
+        patterns: availablePatterns.map((pattern) => ({
+          ...pattern,
+          enabled: !state.disabledPatternIds.includes(pattern.id),
+          playOn: pattern.playOn ?? defaultPatternPlayTargets(pattern),
+        })),
+        deletedPatternIds: state.deletedPatternIds ?? [],
+      });
+      notify(`${result.count} patrones quedaron como predefinidos para todos. Se aplicarán al iniciar una nueva jugada.`, "success");
+    } catch (caught) {
+      notify(caught instanceof Error ? caught.message : "No se pudieron publicar los patrones predefinidos.", "error");
+    } finally {
+      setPublishingPatternDefaults(false);
     }
   };
 
@@ -1416,10 +1824,9 @@ export default function GameConsole() {
     } catch (caught) { notify(caught instanceof Error ? caught.message : "No se pudieron eliminar los patrones.", "error"); }
   };
 
-  const createNewGame = async () => {
-    // Creating a new game must be a single click operation. Browser prompts
-    // can be blocked by embedded browsers and used to leave the previous game
-    // visible when the prompt was dismissed or never rendered.
+  const createNewGame = async (patternMode: "defaults" | "keep") => {
+    if (creatingNewGame) return;
+    setCreatingNewGame(true);
     const date = new Date().toISOString().slice(0, 10);
     const name = `Nueva partida ${date}`;
     try {
@@ -1427,19 +1834,75 @@ export default function GameConsole() {
         action: "createGame",
         name,
         date,
+        patternMode,
       });
+      setSelectedCardIds([]);
       await refresh();
       setView("dashboard");
-      notify("Nuevo juego creado: cartones, bolillas, ganadores y patrones personalizados están en cero.");
+      setNewGamePromptOpen(false);
+      if (demoMode) {
+        notify("Nueva jugada demo: puedes registrar hasta 10 bolillas. Solicita una membresía para continuar sin este límite.", "warning");
+      } else {
+        notify(patternMode === "defaults"
+          ? "Nueva jugada creada con los patrones predefinidos publicados por los desarrolladores."
+          : "Nueva jugada creada conservando tu configuración personal de patrones.");
+      }
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudo crear el nuevo juego.", "error");
+    } finally {
+      setCreatingNewGame(false);
     }
+  };
+
+  const openManualCardEntry = () => {
+    setManualCardKind("classic");
+    setManualGrid(initialGrid);
+    setManualNumber("");
+    setManualSerial("");
+    // Manual cards added while importing a supplier PDF should retain the
+    // same origin label as the neighboring imported cards. Keep it editable
+    // so the operator can replace it when starting a different document.
+    const latestPdfSource = [...(state?.cards ?? [])].reverse().find((card) => {
+      const source = card.sourceFile?.trim() ?? "";
+      return source && !/^(ingreso manual|manual|importaci[oó]n temporal)$/i.test(source);
+    })?.sourceFile ?? "";
+    setManualSourceFile(latestPdfSource);
+    setManualSourcePage("");
+    setManualAdditionalPatternId(manualAdditionalOptions[0]?.id ?? "");
+    setManualNumberPatternId(manualNumberOptions[0]?.id ?? "");
+    setManualFreeName("");
+    setManualFreeCells([]);
+    setManualDesigning(false);
+    setManualOpen(true);
   };
 
   const saveManualCard = async () => {
     if (!state) return;
     const grid = manualGrid.map((value) => Number(value));
-    const layout = createCardLayout("classic-5x5");
+    const selectedAdditionalPattern = manualAdditionalOptions.find((pattern) => pattern.id === manualAdditionalPatternId);
+    const selectedNumberPattern = manualNumberOptions.find((pattern) => pattern.id === manualNumberPatternId);
+    const freeForm = manualCardKind === "additional" && manualAdditionalPatternId === "free";
+    if (manualCardKind === "additional" && (!manualFreeName.trim() || (freeForm && !manualFreeCells.length))) {
+      notify("Escribe un nombre para el juego adicional y selecciona sus casillas.", "warning");
+      return;
+    }
+    if (manualCardKind === "additional" && !selectedAdditionalPattern && !freeForm) {
+      notify("No hay una forma adicional seleccionada para crear el cartón.", "warning");
+      return;
+    }
+    if (manualCardKind === "numbers" && !selectedNumberPattern) {
+      notify("No hay formas numéricas registradas para crear el cartón.", "warning");
+      return;
+    }
+    const layout: CardLayout = manualCardKind === "numbers" && selectedNumberPattern
+      ? createPatternCardLayout(selectedNumberPattern)
+      : freeForm ? {
+      type: "custom", name: manualFreeName.trim(), rows: 5, columns: 5,
+      cells: [...manualFreeCells].sort((a, b) => a - b).map((index) => ({ row: Math.floor(index / 5), column: index % 5 })),
+      manualOverride: true, freeForm: true,
+    } : manualCardKind === "additional" && selectedAdditionalPattern
+      ? { ...createPatternCardLayout(selectedAdditionalPattern, manualFreeName.trim()), freeForm: true }
+      : createCardLayout("classic-5x5");
     const errors = validateBingoCard({ grid, layout });
     if (!manualNumber.trim()) errors.unshift("Asigna un número al cartón.");
     if (state.cards.some((card) => card.number.toLowerCase() === manualNumber.trim().toLowerCase())) {
@@ -1459,8 +1922,8 @@ export default function GameConsole() {
       number: manualNumber.trim(),
       serial: manualSerial.trim(),
       grid,
-      sourceFile: "Ingreso manual",
-      sourcePage: 0,
+      sourceFile: manualSourceFile.trim() || "Ingreso manual",
+      sourcePage: Math.max(0, Math.trunc(Number(manualSourcePage) || 0)),
       status: "active",
       layout,
       reviewStatus: "ready",
@@ -1472,9 +1935,15 @@ export default function GameConsole() {
       setManualOpen(false);
       setManualNumber("");
       setManualSerial("");
+    setManualSourcePage("");
       setManualGrid(initialGrid);
+      setManualCardKind("classic");
       setImportWarnings([]);
-      notify(`Cartón #${card.number} guardado.`);
+      notify(manualCardKind === "additional"
+        ? `Juego adicional “${freeForm ? manualFreeName.trim() : selectedAdditionalPattern?.name}” #${card.number} agregado.`
+        : manualCardKind === "numbers"
+          ? `Cartón de forma numérica “${selectedNumberPattern?.name}” #${card.number} agregado.`
+        : `Cartón #${card.number} guardado.`);
     } catch (caught) {
       notify(caught instanceof Error ? caught.message : "No se pudo guardar el cartón.", "error");
     }
@@ -1557,6 +2026,8 @@ export default function GameConsole() {
             kind,
             pageCount,
             selectedPages: Array.from({ length: pageCount }, (_, index) => index + 1),
+            sellerName: "",
+            distributorName: "",
           });
         } catch (caught) {
           warnings.push(`${file.name}: ${caught instanceof Error ? caught.message : "formato no compatible"}`);
@@ -1604,6 +2075,8 @@ export default function GameConsole() {
         parsed.cards.forEach((card) => {
           drafts.push({
             ...card,
+            sourceSeller: entry.sellerName.trim(),
+            sourceDistributor: entry.distributorName.trim(),
             reviewStatus: card.reviewStatus === "needs-review" ? "needs-review" : "ready",
             reviewNotes: card.reviewNotes ?? [],
           });
@@ -1744,7 +2217,10 @@ export default function GameConsole() {
       notify("Escribe un nombre y selecciona al menos una casilla.", "warning");
       return;
     }
-    const editingOfficial = Boolean(editingPattern && !editingPattern.custom);
+    const editingOfficial = Boolean(
+      editingPattern &&
+      (!editingPattern.custom || state.globalPatternIds?.includes(editingPattern.id)),
+    );
     const pattern: BingoPattern = {
       id: editingOfficial ? `custom-${crypto.randomUUID()}` : (editingPattern?.id ?? `custom-${crypto.randomUUID()}`),
       name: patternName.trim(),
@@ -1824,10 +2300,11 @@ export default function GameConsole() {
       ["PATRONES ACTIVOS", gamePatterns.map((pattern) => pattern.name).join(" · ")],
       ["BOLILLAS", state.draws.map((draw) => draw.number).join(" - ")],
       [],
-      ["CARTÓN", "ESTADO", "ORIGEN", "PÁGINA", "NÚMEROS"],
+      ["N.º IMPRESO", "ID INTERNO", "ESTADO", "ORIGEN", "PÁGINA", "NÚMEROS"],
       ...state.cards.map((card) => [
+        card.printedNumber || "",
         card.number,
-        card.status === "active" ? "Activo" : "Anulado",
+        card.status === "active" ? "Activo" : card.status === "inactive" ? "Inhabilitado" : "Anulado",
         card.sourceFile,
         String(card.sourcePage || ""),
         card.grid.map((number) => number || "LIBRE").join(" "),
@@ -1855,8 +2332,9 @@ export default function GameConsole() {
       workbook,
       XLSX.utils.json_to_sheet(
         state.cards.map((card) => ({
-          Cartón: card.number,
-          Estado: card.status === "active" ? "Activo" : "Anulado",
+          "N.º impreso": card.printedNumber || "",
+          "ID interno": card.number,
+          Estado: card.status === "active" ? "Activo" : card.status === "inactive" ? "Inhabilitado" : "Anulado",
           Origen: card.sourceFile,
           Página: card.sourcePage || "",
           Números: card.grid.map((number) => number || "LIBRE").join(" "),
@@ -1968,11 +2446,15 @@ export default function GameConsole() {
         },
       )
       .map((card, index) => {
-        const nearest = nearestPatternForCard(card, called, allPatterns, winnersByCard.get(card.id) ?? []);
-        return { card, index, nearest, progress: nearest.progress.progress };
+        const wins = winnersByCard.get(card.id) ?? [];
+        const nearest = nearestPatternForCard(card, called, allPatterns, wins);
+        return { card, index, wins, nearest, progress: nearest.progress.progress };
       })
-      .sort((a, b) => b.progress - a.progress || a.index - b.index);
+      .sort((a, b) => Number(b.wins.length > 0) - Number(a.wins.length > 0) || b.progress - a.progress || a.index - b.index);
   }, [allPatterns, called, cardFilter, search, state?.cards, view, winnersByCard]);
+  const selectedCardIdSet = useMemo(() => new Set(selectedCardIds), [selectedCardIds]);
+  const selectedCardCount = state?.cards.filter((card) => selectedCardIdSet.has(card.id)).length ?? 0;
+  const allFilteredCardsSelected = filteredCards.length > 0 && filteredCards.every(({ card }) => selectedCardIdSet.has(card.id));
 
   const navItems: { id: View; label: string; icon: typeof Activity }[] = [
     { id: "dashboard", label: "Sala de juego", icon: LayoutDashboard },
@@ -1981,7 +2463,7 @@ export default function GameConsole() {
     { id: "reports", label: "Reportes", icon: FileSpreadsheet },
     ...(state?.access.role === "admin"
       ? [{ id: "memberships" as View, label: "Usuarios", icon: UserRound }]
-      : []),
+      : [{ id: "memberships" as View, label: "Membresía", icon: ShieldCheck }]),
   ];
 
   if (!authReady) {
@@ -1996,7 +2478,7 @@ export default function GameConsole() {
   if ((!authUser && !demoMode) || authMode === "update") {
     const title =
       authMode === "register"
-        ? "Crear una cuenta"
+        ? "Crear cuenta con Google"
         : authMode === "recover"
           ? "Recuperar acceso"
           : authMode === "update"
@@ -2004,7 +2486,7 @@ export default function GameConsole() {
             : "Bienvenido";
     const description =
       authMode === "register"
-        ? "Regístrate con un correo válido. El administrador aprobará tu acceso."
+        ? "Crea tu cuenta directamente con Google. Después, dentro de la aplicación, podrás solicitar una membresía."
         : authMode === "recover"
           ? "Te enviaremos un enlace seguro para cambiar tu contraseña."
           : authMode === "update"
@@ -2026,10 +2508,7 @@ export default function GameConsole() {
               <button className={authMode === "register" ? "active" : ""} onClick={() => { setAuthMode("register"); setAuthMessage(""); }} type="button">Registrarse</button>
             </div>
           )}
-          <form className="form-stack auth-form" onSubmit={(event) => { event.preventDefault(); void submitAuth(); }}>
-            {authMode === "register" && (
-              <label>Nombre completo<input autoComplete="name" onChange={(event) => setAuthName(event.target.value)} placeholder="Nombre y apellido" value={authName} /></label>
-            )}
+          {authMode !== "register" && <form className="form-stack auth-form" onSubmit={(event) => { event.preventDefault(); void submitAuth(); }}>
             {authMode !== "update" && (
               <label>Correo electrónico<input autoComplete="email" onChange={(event) => setAuthEmail(event.target.value)} placeholder="nombre@correo.com" type="email" value={authEmail} /></label>
             )}
@@ -2038,22 +2517,22 @@ export default function GameConsole() {
             )}
             {authMessage && <div className="auth-message">{authMessage}</div>}
             <button className="primary-button auth-submit" disabled={authBusy} type="submit">
-              {authBusy ? "Procesando..." : authMode === "register" ? "Crear cuenta" : authMode === "recover" ? "Enviar enlace" : authMode === "update" ? "Guardar contraseña" : "Iniciar sesión"}
+              {authBusy ? "Procesando..." : authMode === "recover" ? "Enviar enlace" : authMode === "update" ? "Guardar contraseña" : "Iniciar sesión"}
             </button>
-          </form>
-          {authMode === "login" && (
+          </form>}
+          {(authMode === "login" || authMode === "register") && (
             <>
-              <div className="auth-divider"><span>o</span></div>
-              <button className="secondary-button auth-google" disabled={authBusy} onClick={() => void signInWithGoogle()} type="button">
-                Continuar con Google
+              {authMode !== "register" && <div className="auth-divider"><span>o</span></div>}
+              <button className={`${authMode === "register" ? "primary-button" : "secondary-button"} auth-google`} disabled={authBusy} onClick={() => void signInWithGoogle()} type="button">
+                {authMode === "register" ? "Crear cuenta con Google" : "Continuar con Google"}
               </button>
-              {ADMIN_EMAILS.includes(authEmail.trim().toLowerCase()) && <button className="secondary-button" disabled={authBusy} onClick={() => void sendDeveloperLink()} type="button">Enviar enlace de desarrollador</button>}
+              {authMode === "login" && ADMIN_EMAILS.includes(authEmail.trim().toLowerCase()) && <button className="secondary-button" disabled={authBusy} onClick={() => void sendDeveloperLink()} type="button">Enviar enlace de desarrollador</button>}
             </>
           )}
           {authMode === "login" && <button className="auth-link" onClick={() => { setAuthMode("recover"); setAuthMessage(""); }} type="button">¿Olvidaste tu contraseña?</button>}
           {authMode === "recover" && <button className="auth-link" onClick={() => { setAuthMode("login"); setAuthMessage(""); }} type="button">Volver al inicio de sesión</button>}
-          {authMode === "login" && <button className="secondary-button" onClick={startDemo} type="button">Probar demo — máximo 20 bolillas</button>}
-          <small>Desarrolladores: <strong>{ADMIN_EMAILS.join(" y ")}</strong>. Sus enlaces de correo dan control total; los demás registros requieren membresía.</small>
+          {authMode === "login" && <button className="secondary-button" onClick={() => { setAuthMode("register"); setAuthMessage(""); }} type="button">Crear cuenta con Google y probar demo</button>}
+          <small>{authMode === "register" ? "Después de registrarte, entra a la aplicación; podrás cargar cartones y editar patrones. La demo permite 10 bolillas por jugada." : "Con Google puedes entrar y probar hasta 10 bolillas por jugada antes de solicitar una membresía."} Desarrolladores: <strong>{ADMIN_EMAILS.join(" y ")}</strong>.</small>
         </section>
       </main>
     );
@@ -2069,35 +2548,48 @@ export default function GameConsole() {
   }
 
   if (access && !access.allowed) {
-    const pending = access.role === "pending";
+    const pending = access.membership?.status === "pending";
+    const suspended = access.membership?.status === "suspended";
     return (
-      <main className="membership-screen">
-        <section className="membership-card">
+      <main className="member-access-layout">
+        <aside className="member-access-sidebar">
           <div className="brand membership-brand">
             <div className="brand-mark"><span>B</span><i /></div>
             <div><strong>BINGO</strong><small>CONTROL PRO</small></div>
           </div>
+          <span className="eyebrow">CUENTA</span>
+          <button className="member-access-nav active" type="button"><ShieldCheck size={16} /> Membresía</button>
+          <div className="member-access-sidebar-account"><UserRound size={16} /><span>{access.email}</span></div>
+          <button className="member-access-signout" onClick={() => void supabase.auth.signOut()} type="button">Cerrar sesión</button>
+        </aside>
+        <section className="member-access-content">
+          <header className="member-access-topbar"><span>CUENTA · MEMBRESÍA</span><span>{access.email}</span></header>
+          <div className="member-access-main">
           <span className="eyebrow"><ShieldCheck size={14} /> ACCESO POR MEMBRESÍA</span>
-          <h1>{pending ? "Tu acceso está en revisión" : "Solicita tu acceso"}</h1>
-          <p>{access.reason || "El administrador debe aprobar tu cuenta antes de ingresar."}</p>
+          <h1>{suspended ? "Cuenta suspendida" : pending ? "Completa el envío de tu comprobante" : access.membership?.status === "rejected" ? "Solicitud rechazada" : "Solicita tu acceso"}</h1>
+          <p>{suspended ? "Tu acceso está suspendido. Comunícate con administración para revisar el estado de tu cuenta; no puedes enviar una nueva solicitud mientras siga suspendida." : pending ? "La aplicación no puede comprobar si WhatsApp o correo llegó a enviarse. Adjunta el comprobante en el mensaje y, al volver, confirma el envío aquí. Si no lo enviaste, puedes abrir el mensaje nuevamente." : access.reason || "El administrador debe aprobar tu cuenta antes de ingresar."}</p>
           <div className="membership-email"><UserRound size={17} /><span>{access.email}</span></div>
-          {!pending && (
-            <div className="form-stack">
-              <label>Nombre completo<input onChange={(event) => setMembershipName(event.target.value)} placeholder="Tu nombre" value={membershipName} /></label>
-              <label>Número de comprobante<input onChange={(event) => setMembershipReceipt(event.target.value)} placeholder="Ej. 0012345678" value={membershipReceipt} /></label>
-              <label>WhatsApp <small>opcional</small><input onChange={(event) => setMembershipPhone(event.target.value)} placeholder="593999999999" value={membershipPhone} /></label>
+            {suspended ? <div className="membership-suspended-note" role="status"><ShieldCheck size={18} /><span>Para solicitar una revisión, escribe a <a href={`mailto:${ADMIN_EMAIL}`}>{ADMIN_EMAIL}</a>.</span></div> : <div className="form-stack">
+              {pending && <div className="membership-proof-note" role="status">Tu solicitud no se enviará a revisión hasta que confirmes que adjuntaste y enviaste el comprobante. Si todavía no lo enviaste, vuelve a abrir WhatsApp o correo.</div>}
+              <label>Nombre completo<input autoComplete="name" onChange={(event) => { setMembershipName(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="Tu nombre" required value={membershipName} /></label>
+              <label>Número de comprobante<input autoComplete="off" onChange={(event) => { setMembershipReceipt(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="Ej. 0012345678" required value={membershipReceipt} /></label>
+              <label>Comprobante de depósito o transferencia<input accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={(event) => { setMembershipProofFile(event.target.files?.[0] ?? null); setMembershipRequestError(""); setMembershipComposerOpened(false); setMembershipProofSent(false); }} required type="file" /></label>
+              <small className="membership-proof-note">Selecciona un comprobante legible y verificable (PDF/JPG/PNG, máximo 15 MB). WhatsApp/correo no adjunta archivos automáticamente: debes adjuntar el archivo seleccionado y enviarlo. El archivo no se guarda en la aplicación.</small>
+              <label>WhatsApp <small>opcional</small><input onChange={(event) => { setMembershipPhone(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="593999999999" value={membershipPhone} /></label>
               <div className="membership-plans">
-                <button className={membershipPlan === "monthly" ? "active" : ""} onClick={() => setMembershipPlan("monthly")} type="button"><strong>1 mes</strong><span>$10</span></button>
-                <button className={membershipPlan === "six-months" ? "active" : ""} onClick={() => setMembershipPlan("six-months")} type="button"><strong>6 meses</strong><span>$50</span></button>
-                <button className={membershipPlan === "annual" ? "active" : ""} onClick={() => setMembershipPlan("annual")} type="button"><strong>1 año</strong><span>$80</span></button>
+                <button className={membershipPlan === "monthly" ? "active" : ""} onClick={() => { setMembershipPlan("monthly"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>1 mes</strong><span>$10</span></button>
+                <button className={membershipPlan === "six-months" ? "active" : ""} onClick={() => { setMembershipPlan("six-months"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>6 meses</strong><span>$50</span></button>
+                <button className={membershipPlan === "annual" ? "active" : ""} onClick={() => { setMembershipPlan("annual"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>1 año</strong><span>$80</span></button>
               </div>
               <div className="membership-payment"><strong>Datos para la transferencia</strong><small>Titular: Byron Vera</small><small>Banco Pichincha · Ahorros 2210107606</small><small>Banco Internacional · Ahorros 1950703151</small><small>Banco Guayaquil · Ahorros 0061962064</small></div>
-              <div className="membership-channel"><button className={membershipChannel === "email" ? "active" : ""} onClick={() => setMembershipChannel("email")} type="button">Solicitar por correo</button><button className={membershipChannel === "whatsapp" ? "active" : ""} onClick={() => setMembershipChannel("whatsapp")} type="button">Solicitar por WhatsApp</button></div>
-              <button className="primary-button" onClick={() => void requestMembership()} type="button">Solicitar aprobación</button>
-            </div>
-          )}
-          {error && <div className="membership-error">{error}</div>}
-          <small>Administración y pagos: <a href={`mailto:${ADMIN_EMAIL}`}>{ADMIN_EMAIL}</a>. Cada cuenta funciona en un solo dispositivo.</small>
+              <div className="membership-channel"><button className={membershipChannel === "email" ? "active" : ""} onClick={() => { setMembershipChannel("email"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button">Enviar por correo</button><button className={membershipChannel === "whatsapp" ? "active" : ""} onClick={() => { setMembershipChannel("whatsapp"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button">Enviar por WhatsApp</button></div>
+              {membershipRequestError && <div aria-live="polite" className="membership-error">{membershipRequestError}</div>}
+              <button className="secondary-button" disabled={membershipRequestBusy} onClick={openMembershipComposer} type="button">{membershipChannel === "whatsapp" ? "Abrir WhatsApp para enviar comprobante" : "Abrir correo para enviar comprobante"}</button>
+              <label className="membership-confirm-sent"><input checked={membershipProofSent} disabled={!membershipComposerOpened} onChange={(event) => setMembershipProofSent(event.target.checked)} type="checkbox" />Ya adjunté y envié el comprobante por {membershipChannel === "whatsapp" ? "WhatsApp" : "correo"}.</label>
+              <button className="primary-button" disabled={membershipRequestBusy || !membershipComposerOpened || !membershipProofSent} onClick={() => void requestMembership()} type="button">{membershipRequestBusy ? "Registrando solicitud…" : "Confirmar envío y solicitar membresía"}</button>
+            </div>}
+          {!suspended && <small>Administración y pagos: <a href={`mailto:${ADMIN_EMAIL}`}>{ADMIN_EMAIL}</a>. Cada cuenta funciona en un solo dispositivo.</small>}
+          </div>
         </section>
       </main>
     );
@@ -2179,12 +2671,13 @@ export default function GameConsole() {
               {sound ? <Volume2 size={19} /> : <VolumeX size={19} />}
             </button>
             <button className="icon-button" onClick={() => setSettingsOpen(true)} type="button"><Settings2 size={19} /></button>
-            <button className="secondary-button compact" onClick={() => void createNewGame()} type="button"><RefreshCw size={16} /> Nuevo juego</button>
-            <button className="primary-button compact" onClick={() => setManualOpen(true)} type="button"><Plus size={17} /> Cartón</button>
+            <button className="secondary-button compact" onClick={() => setNewGamePromptOpen(true)} type="button"><RefreshCw size={16} /> Nuevo juego</button>
+            <button className="primary-button compact" onClick={openManualCardEntry} type="button"><Plus size={17} /> Cartón</button>
           </div>
         </header>
 
         <div className="content">
+          {demoMode && <div className="demo-membership-banner"><div><strong>Modo demo · {Math.max(0, (state.access.demoDrawLimit ?? 10) - (state.access.demoDrawsUsed ?? 0))} bolillas disponibles en esta jugada</strong><span>Puedes navegar, cargar cartones y editar patrones. Para registrar más bolillas, solicita una membresía.</span></div><button className="secondary-button compact" onClick={() => setView("memberships")} type="button">Solicitar membresía</button></div>}
           {view === "dashboard" && (
             <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>
               <div className="section-heading">
@@ -2207,6 +2700,7 @@ export default function GameConsole() {
                 <StatCard accent="blue" detail="Evaluación simultánea" icon={Sparkles} label="Patrones activos" value={gamePatterns.length} />
               </div>
 
+              <div className="dashboard-layout">
               <div className="game-grid">
                 <section className="panel caller-panel">
                   <div className="panel-heading">
@@ -2263,6 +2757,44 @@ export default function GameConsole() {
                   </AnimatePresence>
                 </section>
 
+              </div>
+
+              <div className="dashboard-side-stack">
+                <section className="panel live-patterns-panel">
+                  <div className="panel-heading">
+                    <div><span className="eyebrow"><Sparkles size={13} /> PATRONES EN JUEGO</span><h3>Todos se verifican con cada bolilla</h3></div>
+                    <span className="secure-badge"><Activity size={14} /> {gamePatterns.length} activos</span>
+                  </div>
+                  <div className="live-pattern-grid">
+                    {patternStatuses.map(({ pattern, cards, nearest, winners }) => (
+                      <article className={`live-pattern-card ${winners ? "live-pattern-won" : ""}`} key={pattern.id}>
+                        <div>
+                          <PatternMini pattern={pattern} />
+                          <span><strong>{pattern.name}</strong><small>{pattern.category} · {pattern.difficulty}</small></span>
+                        </div>
+                        <div className="pattern-live-progress">
+                          <span><i style={{ width: `${Math.round(nearest * 100)}%` }} /></span>
+                          <b>{Math.round(nearest * 100)}%</b>
+                        </div>
+                        <footer>
+                          <span>{cards} cartones compatibles</span>
+                          <strong>{winners ? `${winners} ganador${winners === 1 ? "" : "es"}` : "En juego"}</strong>
+                          {winners > 0 && (
+                            <button
+                              aria-label={`Inhabilitar ${pattern.name} después de su premio`}
+                              className="live-pattern-disable"
+                              onClick={() => void togglePattern(pattern, false)}
+                              type="button"
+                            >
+                              Inhabilitar patrón
+                            </button>
+                          )}
+                        </footer>
+                      </article>
+                    ))}
+                  </div>
+                </section>
+
                 <section className="panel history-panel">
                   <div className="panel-heading">
                     <div><span className="eyebrow"><History size={13} /> SECUENCIA</span><h3>Historial de bolillas</h3></div>
@@ -2282,31 +2814,6 @@ export default function GameConsole() {
                   )}
                 </section>
               </div>
-
-              <section className="panel live-patterns-panel">
-                <div className="panel-heading">
-                  <div><span className="eyebrow"><Sparkles size={13} /> PATRONES EN JUEGO</span><h3>Todos se verifican con cada bolilla</h3></div>
-                  <span className="secure-badge"><Activity size={14} /> {gamePatterns.length} activos</span>
-                </div>
-                <div className="live-pattern-grid">
-                  {patternStatuses.map(({ pattern, cards, nearest, winners }) => (
-                    <article className="live-pattern-card" key={pattern.id}>
-                      <div>
-                        <PatternMini pattern={pattern} />
-                        <span><strong>{pattern.name}</strong><small>{pattern.category} · {pattern.difficulty}</small></span>
-                      </div>
-                      <div className="pattern-live-progress">
-                        <span><i style={{ width: `${Math.round(nearest * 100)}%` }} /></span>
-                        <b>{Math.round(nearest * 100)}%</b>
-                      </div>
-                      <footer>
-                        <span>{cards} cartones compatibles</span>
-                        <strong>{winners ? `${winners} ganador${winners === 1 ? "" : "es"}` : "En juego"}</strong>
-                      </footer>
-                    </article>
-                  ))}
-                </div>
-              </section>
 
               <div className="lower-grid">
                 <section className="panel">
@@ -2337,26 +2844,27 @@ export default function GameConsole() {
                     />
                   )}
                 </section>
-                <section className="panel winners-panel">
-                  <div className="panel-heading">
-                    <div><span className="eyebrow"><Award size={13} /> VALIDACIONES</span><h3>Ganadores recientes</h3></div>
-                    {state.winners.length > 0 && <span className="winner-count">{state.winners.length}</span>}
-                  </div>
-                  {state.winners.length ? (
-                    <div className="winner-list">
-                      {state.winners.slice(0, 4).map((winner) => (
-                        <button key={winner.id} onClick={() => setWinnerModal([winner])} type="button">
-                          <span><Trophy size={17} /></span>
-                          <div><strong>Cartón #{winner.cardNumber}</strong><small>{winner.patternName}</small></div>
-                          <time>{new Date(winner.validatedAt).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" })}</time>
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <EmptyState icon={Trophy} text="El motor verificará automáticamente todos los cartones." title="Esperando un bingo" />
-                  )}
-                </section>
               </div>
+              </div>
+              <section className="panel winners-panel">
+                <div className="panel-heading">
+                  <div><span className="eyebrow"><Award size={13} /> VALIDACIONES</span><h3>Ganadores recientes</h3></div>
+                  {state.winners.length > 0 && <span className="winner-count">{state.winners.length}</span>}
+                </div>
+                {state.winners.length ? (
+                  <div className="winner-list">
+                    {state.winners.slice(0, 4).map((winner) => (
+                      <button key={winner.id} onClick={() => setWinnerModal([winner])} type="button">
+                        <span><Trophy size={17} /></span>
+                        <div><strong>Cartón {cardNumberLabel(state.cards.find((card) => card.id === winner.cardId) ?? { number: winner.cardNumber })}</strong><small>{winner.patternName}</small></div>
+                        <time>{new Date(winner.validatedAt).toLocaleTimeString("es-EC", { hour: "2-digit", minute: "2-digit" })}</time>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <EmptyState icon={Trophy} text="El motor verificará automáticamente todos los cartones." title="Esperando un bingo" />
+                )}
+              </section>
             </motion.div>
           )}
 
@@ -2364,7 +2872,7 @@ export default function GameConsole() {
             <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>
               <div className="section-heading">
                 <div><span className="eyebrow">ADMINISTRACIÓN</span><h2>Cartones de la partida.</h2><p>Importa PDFs digitales o escaneados; también puedes completar una tabla manualmente.</p></div>
-                <div className="section-actions">{access?.role === "admin" && <><button className="secondary-button" onClick={() => proMaxFileInputRef.current?.click()} type="button"><FileText size={17} /> Importar Studio</button><button className="primary-button" onClick={() => setManualOpen(true)} type="button"><SquarePen size={17} /> Ingreso manual</button></>}</div>
+                <div className="section-actions">{access?.role === "admin" && <><button className="secondary-button" onClick={() => proMaxFileInputRef.current?.click()} type="button"><FileText size={17} /> Importar Studio</button><button className="primary-button" onClick={openManualCardEntry} type="button"><SquarePen size={17} /> Ingreso manual</button></>}</div>
               </div>
               <input
                 accept="application/pdf,.pdf,image/jpeg,.jpg,.jpeg,image/png,.png"
@@ -2446,9 +2954,13 @@ export default function GameConsole() {
                 </section>
               )}
               <div className="cards-toolbar">
-                <div className="search-box"><Search size={17} /><input onChange={(event) => { setSearch(event.target.value); setCardsLimit(12); }} placeholder="Buscar por cartón, serie o archivo…" value={search} /></div>
-                <div><span>{filteredCards.length} cartones · ordenados por avance</span><span>{state.cards.filter((card) => card.status === "void").length} anulados</span>{state.cards.some((card) => card.status === "void") && <button className="ghost-button compact danger-button" onClick={() => void deleteVoidedCards()} type="button"><Trash2 size={14} /> Eliminar anulados</button>}</div>
+                <div className="search-box"><Search size={17} /><input onChange={(event) => setSearch(event.target.value)} placeholder="Buscar por cartón, serie o archivo…" value={search} /></div>
+                <div><span>{filteredCards.length} cartones · ordenados por avance</span><span>{state.cards.filter((card) => card.status === "void").length} anulados</span><span>{state.cards.filter((card) => card.status === "inactive").length} inhabilitados</span>{state.cards.some((card) => card.status === "void") && <button className="ghost-button compact danger-button" onClick={() => void deleteVoidedCards()} type="button"><Trash2 size={14} /> Eliminar anulados</button>}</div>
               </div>
+              {access?.role === "admin" && <div className="cards-selection-toolbar">
+                <label><input aria-label="Seleccionar todos los cartones filtrados" checked={allFilteredCardsSelected} disabled={!filteredCards.length} onChange={toggleAllFilteredCards} type="checkbox" /><span>Seleccionar todos los resultados ({filteredCards.length})</span></label>
+                <div className="cards-selection-actions"><span aria-live="polite">{selectedCardCount} seleccionados</span>{selectedCardCount > 0 && <button className="ghost-button compact" onClick={() => setSelectedCardIds([])} type="button">Limpiar selección</button>}<button className="ghost-button compact" disabled={!selectedCardCount} onClick={() => void setSelectedCardsStatus("inactive")} type="button"><Pause size={14} /> Inhabilitar seleccionados</button><button className="ghost-button compact" disabled={!selectedCardCount} onClick={() => void setSelectedCardsStatus("void")} type="button"><Ban size={14} /> Anular seleccionados</button>{selectedCardCount > 0 && state.cards.some((card) => selectedCardIdSet.has(card.id) && card.status !== "active") && <button className="ghost-button compact" onClick={() => void setSelectedCardsStatus("active")} type="button"><RotateCcw size={14} /> Reactivar</button>}<button className="ghost-button compact danger-button" disabled={!selectedCardCount} onClick={() => void deleteSelectedCards()} type="button"><Trash2 size={14} /> Eliminar seleccionados ({selectedCardCount})</button></div>
+              </div>}
               <div className="pattern-filter-bar card-filter-bar" aria-label="Filtrar cartones por formato">
                 <span>Filtrar cartones:</span>
                 {([
@@ -2459,7 +2971,7 @@ export default function GameConsole() {
                   ["adicionales", "Juegos adicionales"],
                 ] as Array<[CardFilter, string]>).map(([value, label]) => {
                   const count = value === "all" ? state.cards.length : state.cards.filter((card) => cardFilterFor(card) === value).length;
-                  return <button aria-pressed={cardFilter === value} className={cardFilter === value ? "active" : ""} key={value} onClick={() => { setCardFilter(value); setCardsLimit(12); }} type="button">{label} <b>{count}</b></button>;
+                  return <button aria-pressed={cardFilter === value} className={cardFilter === value ? "active" : ""} key={value} onClick={() => setCardFilter(value)} type="button">{label} <b>{count}</b></button>;
                 })}
               </div>
               <div className="card-legend" aria-label="Controles de visualización del cartón">
@@ -2471,7 +2983,7 @@ export default function GameConsole() {
               {filteredCards.length ? (
                 <>
                 <div className="ticket-grid">
-                  {filteredCards.slice(0, cardsLimit).map(({ card, nearest }) => (
+                  {filteredCards.map(({ card, nearest }) => (
                     <CardPreview
                       card={card}
                       called={called}
@@ -2481,6 +2993,8 @@ export default function GameConsole() {
                       onToggleStatus={access?.role === "admin" ? toggleCardStatus : undefined}
                       patterns={allPatterns}
                       precomputedNearest={nearest}
+                      selected={selectedCardIdSet.has(card.id)}
+                      onSelect={access?.role === "admin" ? toggleSelectedCard : undefined}
                       showCalled={cardLayers.called}
                       showPattern={cardLayers.pattern}
                       showPending={cardLayers.pending}
@@ -2488,15 +3002,10 @@ export default function GameConsole() {
                     />
                   ))}
                 </div>
-                {filteredCards.length > cardsLimit && (
-                    <button className="secondary-button load-more-cards" onClick={() => setCardsLimit((current) => current + 12)} type="button">
-                      Cargar 12 más ({filteredCards.length - cardsLimit} restantes)
-                  </button>
-                )}
                 </>
               ) : (
                 <EmptyState
-                  action={<div className="empty-actions"><button className="primary-button" onClick={() => fileInputRef.current?.click()} type="button"><UploadCloud size={16} /> Importar PDF</button>{access?.role === "admin" && <button className="secondary-button" onClick={() => setManualOpen(true)} type="button"><SquarePen size={16} /> Crear manual</button>}</div>}
+                  action={<div className="empty-actions"><button className="primary-button" onClick={() => fileInputRef.current?.click()} type="button"><UploadCloud size={16} /> Importar PDF</button>{access?.role === "admin" && <button className="secondary-button" onClick={openManualCardEntry} type="button"><SquarePen size={16} /> Crear manual</button>}</div>}
                   icon={Grid3X3}
                   text={search ? "Prueba con otro número, serie o nombre de archivo." : "Los cartones aparecerán aquí después de importarlos o crearlos."}
                   title={search ? "No hay coincidencias" : "La colección está vacía"}
@@ -2507,9 +3016,9 @@ export default function GameConsole() {
 
           {view === "patterns" && (
             <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>
-              <div className="section-heading">
-                <div><span className="eyebrow">MODALIDADES</span><h2>Administra los patrones del juego.</h2><p>Inhabilita figuras ya premiadas, reactívalas o elimina patrones de esta partida.</p></div>
-                <div className="section-actions"><button className="ghost-button" onClick={() => setSelectedPatternIds((current) => { const visibleIds = filteredPatterns.map((pattern) => pattern.id); const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => current.includes(id)); return allVisibleSelected ? current.filter((id) => !visibleIds.includes(id)) : [...new Set([...current, ...visibleIds])]; })} type="button">{filteredPatterns.length > 0 && filteredPatterns.every((pattern) => selectedPatternIds.includes(pattern.id)) ? "Deseleccionar todos" : "Seleccionar todos los patrones"}</button><button className="secondary-button" disabled={!selectedPatternIds.length} onClick={() => void deleteSelectedPatterns()} type="button"><Trash2 size={16} /> Eliminar seleccionados ({selectedPatternIds.length})</button><button className="primary-button" onClick={() => openPatternEditor()} type="button"><Plus size={17} /> Crear patrón</button></div>
+                <div className="section-heading">
+                <div><span className="eyebrow">MODALIDADES</span><h2>Administra los patrones del juego.</h2><p>Los filtros por categoría muestran solo patrones habilitados en esta jugada. Usa «Inhabilitados» para revisarlos o reactivarlos. Solo desarrolladores pueden publicar patrones predefinidos para todos.</p></div>
+                <div className="section-actions">{access?.role === "admin" && <button aria-label="Dejar los patrones actuales como predefinidos para todos los usuarios" className="secondary-button" disabled={publishingPatternDefaults} onClick={() => void publishPatternDefaults()} title="Guardar los patrones y su estado actual como predefinidos para todas las cuentas" type="button"><Check size={16} /> {publishingPatternDefaults ? "Publicando…" : "Dejar como predefinidos"}</button>}<button className="ghost-button" onClick={() => setSelectedPatternIds((current) => { const visibleIds = filteredPatterns.map((pattern) => pattern.id); const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => current.includes(id)); return allVisibleSelected ? current.filter((id) => !visibleIds.includes(id)) : [...new Set([...current, ...visibleIds])]; })} type="button">{filteredPatterns.length > 0 && filteredPatterns.every((pattern) => selectedPatternIds.includes(pattern.id)) ? "Deseleccionar todos" : "Seleccionar todos los patrones"}</button><button className="secondary-button" disabled={!selectedPatternIds.length} onClick={() => void deleteSelectedPatterns()} type="button"><Trash2 size={16} /> Eliminar seleccionados ({selectedPatternIds.length})</button><button className="primary-button" onClick={() => openPatternEditor()} type="button"><Plus size={17} /> Crear patrón</button></div>
               </div>
               <div className="pattern-filter-bar" aria-label="Filtrar patrones">
                 <span>Filtrar patrones:</span>
@@ -2519,8 +3028,13 @@ export default function GameConsole() {
                   ["numeros", "Números"],
                   ["adicionales", "Adicionales"],
                   ["sabrositos", "Sabrositos"],
+                  ["inhabilitados", "Inhabilitados"],
                 ] as Array<[PatternFilter, string]>).map(([value, label]) => {
-                  const count = value === "all" ? availablePatterns.length : availablePatterns.filter((pattern) => patternMatchesFilter(pattern, value)).length;
+                  const count = value === "all"
+                    ? allPatterns.length
+                    : value === "inhabilitados"
+                      ? inactivePatterns.length
+                      : allPatterns.filter((pattern) => patternMatchesFilter(pattern, value)).length;
                   return <button aria-pressed={patternFilter === value} className={patternFilter === value ? "active" : ""} key={value} onClick={() => { setPatternFilter(value); setPatternLimit(60); }} type="button">{label} <b>{count}</b></button>;
                 })}
               </div>
@@ -2554,8 +3068,8 @@ export default function GameConsole() {
                       </div>
                       {(normalizePatternCategory(pattern) === "Números" || normalizePatternCategory(pattern) === "Numeros") && <fieldset className="pattern-targets">
                         <legend>Jugar este patrón en</legend>
-                        <label><input checked={pattern.playOn?.includes("numbers") ?? true} onChange={(event) => void setPatternTarget(pattern, "numbers", event.target.checked)} type="checkbox" /> Hojas de números</label>
-                        <label><input checked={pattern.playOn?.includes("classic-5x5") ?? true} onChange={(event) => void setPatternTarget(pattern, "classic-5x5", event.target.checked)} type="checkbox" /> Cartones 5×5</label>
+                        <label><input checked={pattern.playOn?.includes("numbers") ?? true} onChange={(event) => void setPatternTarget(pattern, "numbers", event.target.checked)} type="checkbox" /> Hojas de números (figura completa)</label>
+                        <label><input checked={pattern.playOn?.includes("classic-5x5") ?? false} onChange={(event) => void setPatternTarget(pattern, "classic-5x5", event.target.checked)} type="checkbox" /> Tablones 5×5</label>
                       </fieldset>}
                       <footer><span>{pattern.category}</span><span>{pattern.difficulty}</span></footer>
                   </article>
@@ -2589,7 +3103,7 @@ export default function GameConsole() {
                       if (!card || !pattern) return null;
                       return (
                         <article className="winning-card-report" key={winner.id}>
-                          <header><span><Trophy size={15} /> Cartón #{winner.cardNumber}</span><b>{winner.patternName}</b></header>
+                          <header><span><Trophy size={15} /> Cartón {cardNumberLabel(card)}</span><b>{winner.patternName}</b></header>
                           <BingoGrid called={called} compact grid={card.grid} pattern={pattern} />
                           <footer><span>{card.sourceFile}{card.sourcePage ? ` · pág. ${card.sourcePage}` : ""}</span><time>{new Date(winner.validatedAt).toLocaleString("es-EC")}</time></footer>
                         </article>
@@ -2638,28 +3152,102 @@ export default function GameConsole() {
               </div>
               <section className="panel membership-admin-panel">
                 <div className="panel-heading"><div><span className="eyebrow">SOLICITUDES</span><h3>Control de acceso</h3></div><span className="secure-badge"><ShieldCheck size={14} /> Administrador</span></div>
+                <div className="membership-filters" aria-label="Filtrar cuentas por estado">
+                  {([
+                    ["all", `Todas ${(state.memberships ?? []).length}`],
+                    ["active", `Activas ${(state.memberships ?? []).filter((item) => item.status === "approved" && Boolean(item.expiresAt) && new Date(item.expiresAt as string).getTime() > Date.now()).length}`],
+                    ["inactive", `Inactivas ${(state.memberships ?? []).filter((item) => !(item.status === "approved" && Boolean(item.expiresAt) && new Date(item.expiresAt as string).getTime() > Date.now())).length}`],
+                  ] as const).map(([filter, label]) => (
+                    <button className={membershipFilter === filter ? "active" : ""} key={filter} onClick={() => setMembershipFilter(filter)} type="button">{label}</button>
+                  ))}
+                  <small>Inactivas: membresía vencida o solicitud aún no aprobada.</small>
+                </div>
                 <div className="membership-list">
-                  {(state.memberships ?? []).map((membership) => (
+                  {(state.memberships ?? []).filter((membership) => {
+                    const active = membership.status === "approved" && Boolean(membership.expiresAt) && new Date(membership.expiresAt as string).getTime() > Date.now();
+                    return membershipFilter === "all" || (membershipFilter === "active" ? active : !active);
+                  }).map((membership) => {
+                    const isDeveloper = ADMIN_EMAILS.includes(membership.email.toLowerCase());
+                    const statusLabel = membership.status === "approved" ? "Aprobado" : membership.status === "pending" ? "Pendiente" : membership.status === "rejected" ? "Rechazado" : membership.status === "suspended" ? "Suspendido" : "Vencido";
+                    return (
                     <article key={membership.id}>
-                      <span className={`membership-status status-${membership.status}`}>{membership.status}</span>
+                      <span className={`membership-status status-${membership.status}`}>{statusLabel}</span>
                       <div><strong>{membership.name || "Sin nombre"}</strong><small>{membership.email}</small></div>
-                      <div><b>{membership.plan === "annual" ? "1 año · $80" : membership.plan === "six-months" ? "6 meses · $50" : "1 mes · $10"}</b><small>Comprobante: {membership.receiptNumber || "No indicado"} · {membership.expiresAt ? `Hasta ${new Date(membership.expiresAt).toLocaleDateString("es-EC")}` : "Sin activar"}</small></div>
+                      <div><b>{membership.plan === "annual" ? "1 año · $80" : membership.plan === "six-months" ? "6 meses · $50" : "1 mes · $10"}</b><small>Comprobante: {membership.receiptNumber || "No indicado"} · {membership.expiresAt ? `Hasta ${new Date(membership.expiresAt).toLocaleDateString("es-EC")}` : "Sin activar"}</small><small>Avisos: {membership.renewalNotificationsEnabled === false ? "Baja solicitada" : "Activos"}</small></div>
                       <div className="membership-actions">
-                        {membership.status !== "approved" && <button className="primary-button compact" onClick={() => void manageMembership(membership, "approveMembership")} type="button">Aprobar</button>}
-                        {membership.deviceBound && <button className="secondary-button compact" onClick={() => void manageMembership(membership, "resetMembershipDevice")} type="button">Cambiar dispositivo</button>}
-                        {membership.status === "pending" && <button className="ghost-button compact" onClick={() => void manageMembership(membership, "rejectMembership")} type="button">Rechazar</button>}
+                        {isDeveloper ? <span className="membership-protected"><ShieldCheck size={13} /> Protegido</span> : <>
+                          {membership.status === "pending" && <button className="primary-button compact" onClick={() => void manageMembership(membership, "approveMembership")} type="button">Aprobar</button>}
+                          {membership.deviceBound && <button className="secondary-button compact" onClick={() => void manageMembership(membership, "resetMembershipDevice")} type="button">Cambiar dispositivo</button>}
+                          {membership.status === "pending" && <button className="ghost-button compact" onClick={() => void manageMembership(membership, "rejectMembership")} type="button">Rechazar</button>}
+                          <button aria-label={`Editar usuario ${membership.email}`} className="secondary-button compact membership-icon-action" onClick={() => openMembershipEditor(membership)} title="Editar usuario" type="button"><PencilLine size={14} /> Editar</button>
+                          {membership.status === "suspended"
+                            ? <button className="secondary-button compact membership-icon-action" onClick={() => void manageMembership(membership, "restoreMembership")} title="Reactivar usuario" type="button"><RotateCcw size={14} /> Reactivar</button>
+                            : <button className="secondary-button compact membership-icon-action" onClick={() => { if (window.confirm(`Suspender la cuenta ${membership.email}? Se bloqueará su acceso hasta que la reactives.`)) void manageMembership(membership, "suspendMembership"); }} title="Suspender usuario" type="button"><Pause size={14} /> Suspender</button>}
+                          <button aria-label={`Eliminar registro de ${membership.email}`} className="ghost-button compact membership-icon-action membership-delete-action" onClick={() => void deleteMembershipRecord(membership)} title="Eliminar registro de membresía" type="button"><Trash2 size={14} /> Eliminar</button>
+                        </>}
                       </div>
                     </article>
-                  ))}
-                  {!(state.memberships ?? []).length && <EmptyState icon={UserRound} text="Las solicitudes nuevas aparecerán aquí para su aprobación." title="No hay usuarios registrados" />}
+                    );
+                  })}
+                  {!(state.memberships ?? []).filter((membership) => {
+                    const active = membership.status === "approved" && Boolean(membership.expiresAt) && new Date(membership.expiresAt as string).getTime() > Date.now();
+                    return membershipFilter === "all" || (membershipFilter === "active" ? active : !active);
+                  }).length && <EmptyState icon={UserRound} text="No hay cuentas en este filtro." title="Sin resultados" />}
                 </div>
               </section>
+            </motion.div>
+          )}
+
+          {view === "memberships" && state.access.role !== "admin" && (
+            <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>
+              <div className="section-heading"><div><span className="eyebrow">CUENTA</span><h2>Membresía</h2><p>Consulta tu vigencia o solicita acceso para continuar usando Bingo Control Pro.</p></div></div>
+              {state.access.membership?.status === "approved" && state.access.membership.expiresAt && new Date(state.access.membership.expiresAt).getTime() > Date.now() ? (
+                <section className="panel member-plan-panel"><span className="membership-status status-approved">ACTIVA</span><h3>{state.access.membership.plan === "annual" ? "Plan anual" : state.access.membership.plan === "six-months" ? "Plan de 6 meses" : "Plan mensual"}</h3><p>Tu membresía está vigente hasta el {new Date(state.access.membership.expiresAt).toLocaleDateString("es-EC")}.</p><small>Te avisaremos por correo 7 días antes del vencimiento, el día que venza y semanalmente después. Puedes cancelar esos avisos desde el enlace incluido en cada correo.</small></section>
+              ) : (state.access.membership?.status ?? state.access.membershipStatus) === "pending" && !membershipRetry ? (
+                <section className="panel member-plan-panel"><span className="membership-status status-pending">EN REVISIÓN</span><h3>Solicitud pendiente de verificación</h3><p>La aplicación no puede confirmar si WhatsApp recibió el mensaje. Si el administrador aún no recibió tu comprobante, puedes volver a enviarlo; si ya lo enviaste, espera la revisión.</p><button className="secondary-button compact" onClick={() => { setMembershipRetry(true); setMembershipRequestError(""); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button">Volver a solicitar / enviar comprobante</button></section>
+              ) : (
+                <section className="membership-card membership-inline-card">
+                  <span className="eyebrow"><ShieldCheck size={14} /> ACCESO POR MEMBRESÍA</span><h3>{membershipRetry ? "Completa o reenvía tu comprobante" : "Solicita o reactiva tu acceso"}</h3><p>Elige un plan y registra el número del comprobante de transferencia. La solicitud solo se registra después de que indiques que lo enviaste.</p>
+                  {!authUser ? <div className="form-stack"><p>Para enviar una solicitud, primero crea tu cuenta con Google.</p><button className="primary-button" onClick={() => { setDemoMode(false); setState(null); setAccess(null); setAuthMode("register"); setAuthMessage(""); }} type="button">Crear cuenta con Google</button></div> : <div className="form-stack">
+                    <div className="membership-email"><UserRound size={17} /><span>{state.access.email}</span></div>
+                    <label>Nombre completo<input autoComplete="name" onChange={(event) => { setMembershipName(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="Tu nombre" required value={membershipName} /></label>
+                    <label>Número de comprobante<input autoComplete="off" onChange={(event) => { setMembershipReceipt(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="Ej. 0012345678" required value={membershipReceipt} /></label>
+                    <label>Comprobante de depósito o transferencia<input accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={(event) => { setMembershipProofFile(event.target.files?.[0] ?? null); setMembershipRequestError(""); setMembershipComposerOpened(false); setMembershipProofSent(false); }} required type="file" /></label>
+                    <small className="membership-proof-note">Selecciona un comprobante legible y verificable (PDF/JPG/PNG, máximo 15 MB). WhatsApp/correo no adjunta archivos automáticamente: debes adjuntar el archivo seleccionado y enviarlo. El archivo no se guarda en la aplicación.</small>
+                    <label>WhatsApp <small>opcional</small><input onChange={(event) => { setMembershipPhone(event.target.value); setMembershipComposerOpened(false); setMembershipProofSent(false); }} placeholder="593999999999" value={membershipPhone} /></label>
+                    <div className="membership-plans">
+                      <button className={membershipPlan === "monthly" ? "active" : ""} onClick={() => { setMembershipPlan("monthly"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>1 mes</strong><span>$10</span></button>
+                      <button className={membershipPlan === "six-months" ? "active" : ""} onClick={() => { setMembershipPlan("six-months"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>6 meses</strong><span>$50</span></button>
+                      <button className={membershipPlan === "annual" ? "active" : ""} onClick={() => { setMembershipPlan("annual"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button"><strong>1 año</strong><span>$80</span></button>
+                    </div>
+                    <div className="membership-payment"><strong>Datos para la transferencia</strong><small>Titular: Byron Vera</small><small>Banco Pichincha · Ahorros 2210107606</small><small>Banco Internacional · Ahorros 1950703151</small><small>Banco Guayaquil · Ahorros 0061962064</small></div>
+                    <div className="membership-channel"><button className={membershipChannel === "email" ? "active" : ""} onClick={() => { setMembershipChannel("email"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button">Enviar por correo</button><button className={membershipChannel === "whatsapp" ? "active" : ""} onClick={() => { setMembershipChannel("whatsapp"); setMembershipComposerOpened(false); setMembershipProofSent(false); }} type="button">Enviar por WhatsApp</button></div>
+                    {membershipRequestError && <div aria-live="polite" className="membership-error">{membershipRequestError}</div>}
+                    <button className="secondary-button" disabled={membershipRequestBusy} onClick={openMembershipComposer} type="button">{membershipChannel === "whatsapp" ? "Abrir WhatsApp para enviar comprobante" : "Abrir correo para enviar comprobante"}</button>
+                    <label className="membership-confirm-sent"><input checked={membershipProofSent} disabled={!membershipComposerOpened} onChange={(event) => setMembershipProofSent(event.target.checked)} type="checkbox" />Ya adjunté y envié el comprobante por {membershipChannel === "whatsapp" ? "WhatsApp" : "correo"}.</label>
+                    <button className="primary-button" disabled={membershipRequestBusy || !membershipComposerOpened || !membershipProofSent} onClick={() => void requestMembership()} type="button">{membershipRequestBusy ? "Registrando solicitud…" : "Confirmar envío y solicitar membresía"}</button>
+                  </div>}
+                </section>
+              )}
             </motion.div>
           )}
         </div>
       </section>
 
       <AnimatePresence>
+        {newGamePromptOpen && (
+          <motion.div animate={{ opacity: 1 }} className="modal-backdrop" exit={{ opacity: 0 }} initial={{ opacity: 0 }}>
+            <motion.section animate={{ opacity: 1, scale: 1, y: 0 }} aria-modal="true" className="modal" exit={{ opacity: 0, scale: 0.98, y: 12 }} initial={{ opacity: 0, scale: 0.98, y: 12 }} role="dialog">
+              <header><div><span className="eyebrow">NUEVA JUGADA</span><h2>¿Qué patrones quieres usar?</h2></div><button aria-label="Cerrar" className="icon-button" disabled={creatingNewGame} onClick={() => setNewGamePromptOpen(false)} type="button"><X size={19} /></button></header>
+              <p>Elige si esta jugada comienza con los predefinidos publicados por los desarrolladores o conserva tu configuración personal de patrones. La jugada nueva inicia sin cartones, bolillas ni ganadores anteriores.{demoMode ? " Esta nueva jugada tendrá un límite demo de 10 bolillas; solicita una membresía para seguir registrando sin ese límite." : ""}</p>
+              <footer>
+                <button className="ghost-button" disabled={creatingNewGame} onClick={() => setNewGamePromptOpen(false)} type="button">Cancelar</button>
+                <button className="secondary-button" disabled={creatingNewGame} onClick={() => void createNewGame("keep")} type="button"><Sparkles size={16} /> Conservar mi arreglo</button>
+                <button className="primary-button" disabled={creatingNewGame} onClick={() => void createNewGame("defaults")} type="button"><RefreshCw size={16} /> {creatingNewGame ? "Creando…" : "Restaurar predefinidos"}</button>
+              </footer>
+            </motion.section>
+          </motion.div>
+        )}
         {pageSelectionOpen && (
           <motion.div animate={{ opacity: 1 }} className="modal-backdrop" exit={{ opacity: 0 }} initial={{ opacity: 0 }}>
             <motion.section animate={{ opacity: 1, scale: 1, y: 0 }} className="modal page-selection-modal" exit={{ opacity: 0, scale: 0.98, y: 12 }} initial={{ opacity: 0, scale: 0.98, y: 12 }}>
@@ -2674,6 +3262,10 @@ export default function GameConsole() {
                     <div className="page-selection-heading">
                       <div><strong title={entry.file.name}>{entry.file.name}</strong><small>{entry.pageCount} {entry.pageCount === 1 ? "página" : "páginas"} · {entry.selectedPages.length} seleccionadas</small></div>
                       <div><button className="ghost-button compact" onClick={() => updateSelectedPages(entry.id, Array.from({ length: entry.pageCount }, (_, index) => index + 1))} type="button">Todas</button><button className="ghost-button compact" onClick={() => updateSelectedPages(entry.id, [])} type="button">Ninguna</button></div>
+                    </div>
+                    <div className="page-selection-metadata">
+                      <label>Nombre del vendedor <input onChange={(event) => setPageSelectionDrafts((current) => current.map((item) => item.id === entry.id ? { ...item, sellerName: event.target.value } : item))} placeholder="Opcional" value={entry.sellerName} /></label>
+                      <label>Nombre del distribuidor <input onChange={(event) => setPageSelectionDrafts((current) => current.map((item) => item.id === entry.id ? { ...item, distributorName: event.target.value } : item))} placeholder="Opcional" value={entry.distributorName} /></label>
                     </div>
                     <div aria-label={`Páginas de ${entry.file.name}`} className="page-selection-grid">
                       {Array.from({ length: entry.pageCount }, (_, index) => index + 1).map((page) => (
@@ -2703,7 +3295,7 @@ export default function GameConsole() {
                 <span><strong>{importDrafts.filter((card) => card.reviewStatus !== "needs-review").length}</strong> listos para guardar</span>
                 <span><strong>{importDrafts.filter((card) => card.reviewStatus === "needs-review").length}</strong> pendientes</span>
               </div>
-              <p className="import-review-help">Confirma la numeración y el tipo de cartón. Solo los cartones listos se guardarán en la partida actual; los archivos PDF se procesan localmente y no se conservan.</p>
+              <p className="import-review-help">Confirma la numeración y el tipo de cartón. Los cartones pendientes pueden tener casillas sin leer o números dudosos: edítalos y completa esas casillas antes de guardar. Solo se guardarán los cartones revisados; el PDF se procesa localmente y no se conserva.</p>
               <div className="import-review-list">
                 {importDrafts.map((card) => {
                   const needsReview = card.reviewStatus === "needs-review";
@@ -2728,35 +3320,69 @@ export default function GameConsole() {
         {manualOpen && (
           <motion.div animate={{ opacity: 1 }} className="modal-backdrop" exit={{ opacity: 0 }} initial={{ opacity: 0 }}>
             <motion.section animate={{ opacity: 1, scale: 1, y: 0 }} className="modal manual-modal" exit={{ opacity: 0, scale: 0.98, y: 12 }} initial={{ opacity: 0, scale: 0.98, y: 12 }}>
-              <header><div><span className="eyebrow">INGRESO MANUAL</span><h2>Crear un cartón</h2></div><button className="icon-button" onClick={() => setManualOpen(false)} type="button"><X size={19} /></button></header>
+              <header><div><span className="eyebrow">INGRESO MANUAL</span><h2>{manualCardKind === "additional" ? "Crear un juego adicional" : manualCardKind === "numbers" ? "Crear cartón de forma numérica" : "Crear un cartón"}</h2></div><button className="icon-button" onClick={() => setManualOpen(false)} type="button"><X size={19} /></button></header>
               <div className="manual-layout">
                 <div className="manual-fields">
+                  <label>Tipo de juego<select onChange={(event) => { const kind = event.target.value as "classic" | "additional" | "numbers"; setManualCardKind(kind); setManualGrid(kind === "classic" ? initialGrid : Array.from({ length: 25 }, () => "")); setManualFreeName(kind === "additional" ? selectedManualAdditionalPattern?.name ?? "" : ""); }} value={manualCardKind}><option value="classic">Cartón tradicional 5×5</option><option value="numbers">Forma de número</option><option value="additional">Juego adicional</option></select></label>
+                  {manualCardKind === "numbers" && <>
+                    <label>Forma numérica<select onChange={(event) => { setManualNumberPatternId(event.target.value); setManualGrid(Array.from({ length: 25 }, () => "")); }} value={manualNumberPatternId}>{manualNumberOptions.map((pattern) => <option key={pattern.id} value={pattern.id}>{pattern.name}</option>)}</select></label>
+                    <div className="manual-note"><Sparkles size={17} /><p><strong>Forma de número</strong>Ingresa todos los números de la figura. El bingo se valida al completar la forma completa.</p></div>
+                  </>}
+                  {manualCardKind === "additional" && <>
+                  <label>Forma adicional<select onChange={(event) => { const patternId = event.target.value; setManualAdditionalPatternId(patternId); setManualFreeName(manualAdditionalOptions.find((pattern) => pattern.id === patternId)?.name ?? ""); setManualDesigning(patternId === "free"); setManualFreeCells([]); setManualGrid(Array.from({ length: 25 }, () => "")); }} value={manualAdditionalPatternId}>{manualAdditionalOptions.map((pattern) => <option key={pattern.id} value={pattern.id}>{pattern.name}</option>)}<option value="free">Crear forma libre…</option></select></label>
+                    <label>Nombre del juego adicional<input maxLength={60} onChange={(event) => setManualFreeName(event.target.value)} placeholder="Ej. Estrella" value={manualFreeName} /></label>
+                    {manualAdditionalPatternId === "free" && <>
+                      <small>{manualFreeCells.length} casillas seleccionadas.</small>
+                    </>}
+                    <div className="manual-note"><Sparkles size={17} /><p><strong>Juego adicional</strong>Ingresa los números solo en las casillas de la forma. Se guardará como adicional y no como cartón 5×5.</p></div>
+                  </>}
                   <label>Número del cartón<input onChange={(event) => setManualNumber(event.target.value)} placeholder="Ej. A-001" value={manualNumber} /></label>
                   <label>Serie <small>opcional</small><input onChange={(event) => setManualSerial(event.target.value)} placeholder="Ej. LOTE-2026" value={manualSerial} /></label>
-                  <div className="manual-note"><ShieldCheck size={17} /><p><strong>Validación automática</strong>Comprobaremos casillas vacías, duplicados y números fuera de rango.</p></div>
-                  <label className="free-toggle"><input checked={manualGrid[12] === "0"} onChange={(event) => setManualGrid((current) => current.map((value, index) => index === 12 ? (event.target.checked ? "0" : "") : value))} type="checkbox" /><span /><div><strong>Centro libre</strong><small>La casilla central contará como marcada.</small></div></label>
+                  <label>Nombre del archivo PDF <small>se propone el último archivo importado; puedes cambiarlo</small><input maxLength={240} onChange={(event) => setManualSourceFile(event.target.value)} placeholder="Ej. Loquito2-CamScanner 12-19-2026.pdf" value={manualSourceFile} /></label>
+                  <label>Página del archivo <small>opcional</small><input inputMode="numeric" min="1" onChange={(event) => setManualSourcePage(event.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="Ej. 17" type="number" value={manualSourcePage} /></label>
+                  {manualCardKind === "classic" && <>
+                    <div className="manual-note"><ShieldCheck size={17} /><p><strong>Validación automática</strong>Comprobaremos casillas vacías, duplicados y números fuera de rango.</p></div>
+                    <label className="free-toggle"><input checked={manualGrid[12] === "0"} onChange={(event) => setManualGrid((current) => current.map((value, index) => index === 12 ? (event.target.checked ? "0" : "") : value))} type="checkbox" /><span /><div><strong>Centro libre</strong><small>La casilla central contará como marcada.</small></div></label>
+                  </>}
+                  {manualCardKind === "numbers" && manualNumberCells.has(12) && <label className="free-toggle"><input checked={manualGrid[12] === "0"} onChange={(event) => setManualGrid((current) => current.map((value, index) => index === 12 ? (event.target.checked ? "0" : "") : value))} type="checkbox" /><span /><div><strong>Centro libre</strong><small>La casilla central contará como marcada y no requerirá un número.</small></div></label>}
                 </div>
-                <div className="manual-grid">
-                  <div className="manual-bingo-head">{BINGO.map((letter) => <span key={letter}>{letter}</span>)}</div>
+                <div className="manual-grid" id="manual-card-grid">
+                  {manualCardKind !== "classic" && <div className="grid-entry-tools">
+                    <strong>{manualCardKind === "additional" && manualAdditionalPatternId === "free" && manualDesigning ? "1. Diseñar forma" : "Ingresar números"}</strong>
+                    {manualAdditionalPatternId === "free" && <button className="secondary-button" disabled={manualDesigning && !manualFreeCells.length} onClick={() => {
+                      setManualDesigning(!manualDesigning);
+                      if (manualDesigning) focusFirstCardNumber("manual-card-grid");
+                    }} type="button">{manualDesigning ? "2. Ingresar números" : "Editar forma"}</button>}
+                    <p>{manualCardKind === "additional" && manualAdditionalPatternId === "free" && manualDesigning ? "Selecciona las casillas y pulsa Ingresar números." : "Escribe un número en cada casilla habilitada."}</p>
+                  </div>}
+                  {manualCardKind === "classic" && <div className="manual-bingo-head">{BINGO.map((letter) => <span key={letter}>{letter}</span>)}</div>}
                   <div>
-                    {manualGrid.map((value, index) => (
+                    {manualGrid.map((value, index) => manualCardKind === "additional" && manualAdditionalPatternId === "free" && manualDesigning ? (
+                      <button aria-label={`Casilla ${index + 1}`} aria-pressed={manualAdditionalCells.has(index)} className={`shape-cell ${manualAdditionalCells.has(index) ? "active" : ""}`} key={index} onClick={() => {
+                        setManualFreeCells((current) => current.includes(index) ? current.filter((cell) => cell !== index) : [...current, index]);
+                        setManualGrid((current) => current.map((item, cell) => cell === index ? "" : item));
+                      }} type="button">{manualAdditionalCells.has(index) ? "✓" : "·"}</button>
+                    ) : (
                       <input
                         aria-label={`Casilla ${index + 1}`}
-                        className={index === 12 && value === "0" ? "free" : ""}
-                        disabled={index === 12 && value === "0"}
+                        className={(manualCardKind === "classic" || manualCardKind === "numbers") && index === 12 && value === "0" ? "free" : ""}
+                        disabled={manualCardKind === "classic" ? index === 12 && value === "0" : manualCardKind === "numbers" && index === 12 && value === "0" ? true : !manualEntryCells?.has(index)}
                         inputMode="numeric"
                         key={index}
                         max="90"
                         min="1"
-                        onChange={(event) => setManualGrid((current) => current.map((item, cell) => cell === index ? event.target.value.replace(/\D/g, "").slice(0, 2) : item))}
-                        placeholder={index === 12 ? "LIBRE" : "—"}
-                        value={index === 12 && value === "0" ? "LIBRE" : value}
+                        onChange={(event) => {
+                          const next = event.currentTarget.value.replace(/\D/g, "").slice(0, 2);
+                          setManualGrid((current) => current.map((item, cell) => cell === index ? next : item));
+                        }}
+                        placeholder={(manualCardKind === "classic" || manualCardKind === "numbers") && index === 12 && value === "0" ? "LIBRE" : manualCardKind !== "classic" && !manualEntryCells?.has(index) ? "·" : "—"}
+                        value={(manualCardKind === "classic" || manualCardKind === "numbers") && index === 12 && value === "0" ? "LIBRE" : value}
                       />
                     ))}
                   </div>
                 </div>
               </div>
-              <footer><button className="ghost-button" onClick={() => setManualOpen(false)} type="button">Cancelar</button><button className="primary-button" onClick={() => void saveManualCard()} type="button"><Check size={17} /> Guardar cartón</button></footer>
+              <footer><button className="ghost-button" onClick={() => setManualOpen(false)} type="button">Cancelar</button><button className="primary-button" onClick={() => void saveManualCard()} type="button"><Check size={17} /> {manualCardKind === "additional" ? "Agregar juego adicional" : manualCardKind === "numbers" ? "Guardar cartón numérico" : "Guardar cartón"}</button></footer>
             </motion.section>
           </motion.div>
         )}
@@ -2771,23 +3397,48 @@ export default function GameConsole() {
               <div className="card-editor-layout">
                 <div className="card-editor-fields">
                   <label>Número del cartón<input onChange={(event) => setCardDraft((current) => current ? { ...current, number: event.target.value } : current)} value={cardDraft.number} /></label>
+                  <label>Número impreso en el PDF <small>opcional</small><input onChange={(event) => setCardDraft((current) => current ? { ...current, printedNumber: event.target.value } : current)} placeholder="Ej. S #1 o #026253" value={cardDraft.printedNumber ?? ""} /></label>
                   <label>Serie <small>opcional</small><input onChange={(event) => setCardDraft((current) => current ? { ...current, serial: event.target.value } : current)} value={cardDraft.serial ?? ""} /></label>
+                  <label>Nombre del archivo PDF <small>opcional</small><input maxLength={240} onChange={(event) => setCardDraft((current) => current ? { ...current, sourceFile: event.target.value } : current)} placeholder="Ingreso manual" value={cardDraft.sourceFile} /></label>
+                  <label>Página del archivo <small>opcional</small><input inputMode="numeric" min="1" onChange={(event) => setCardDraft((current) => current ? { ...current, sourcePage: Math.max(0, Math.trunc(Number(event.target.value) || 0)) } : current)} placeholder="Sin página" type="number" value={cardDraft.sourcePage || ""} /></label>
                   <label>Tipo de juego
-                    <select onChange={(event) => updateCardDraftType(event.target.value as CardType)} value={cardDraft.layout?.type ?? "classic-5x5"}>
-                      {CARD_TYPE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                    <select onChange={(event) => updateCardDraftType(event.target.value as CardEditorSelection)} value={cardEditorSelection(cardDraft)}>
+                      <optgroup label="Estructuras">{CARD_TYPE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</optgroup>
+                      <optgroup label="Formas de números y adicionales">{CARD_EDITOR_PATTERN_OPTIONS.map((pattern) => <option key={pattern.id} value={`pattern:${pattern.id}`}>{pattern.name}</option>)}</optgroup>
                     </select>
                   </label>
                   <div className="manual-note"><PencilLine size={17} /><p><strong>Corrección manual</strong>Completa las casillas faltantes o cambia la forma detectada. Al guardar se validan rangos, repetidos y duplicados.</p></div>
+                  {cardLayoutFor(cardDraft).type !== "classic-5x5" && cardLayoutFor(cardDraft).rows === 5 && cardLayoutFor(cardDraft).columns === 5 && (
+                    <button aria-pressed={editingCardShape} className="secondary-button" onClick={() => {
+                      setEditingCardShape((active) => !active);
+                      if (editingCardShape) focusFirstCardNumber("edit-card-grid");
+                    }} type="button">
+                      <PencilLine size={16} /> {editingCardShape ? "Volver a editar números" : "Editar forma de casillas"}
+                    </button>
+                  )}
+                  {(cardLayoutFor(cardDraft).freeForm || additionalPatternForCard(cardDraft) || (!isClassicCard(cardDraft) && !isNumberPatternCard(cardDraft) && cardLayoutFor(cardDraft).type !== "sabrosito-5")) && <label>Nombre del juego adicional<input maxLength={60} onChange={(event) => {
+                    const name = event.currentTarget.value;
+                    setCardDraft((current) => {
+                      if (!current) return current;
+                      const layout = cardLayoutFor(current);
+                      return { ...current, layout: { ...layout, type: "custom", name, manualOverride: true, freeForm: true } };
+                    });
+                  }} value={cardLayoutFor(cardDraft).name} /></label>}
+                  {editingCardShape && <p className="card-shape-instructions">Pulsa cada casilla para incluirla o quitarla de la figura. Al quitarla se borra su número. Después vuelve a editar los números.</p>}
                 </div>
-                <div className="card-editor-grid">
+                <div className="card-editor-grid" id="edit-card-grid">
+                  <div className="grid-entry-tools"><strong>{editingCardShape ? "Diseñar forma" : "Editar números"}</strong><p>{editingCardShape ? "Selecciona las casillas y vuelve a editar números." : "Pulsa cada casilla de la figura para escribir su número."}</p></div>
                   <div className="manual-bingo-head">{BINGO.map((letter) => <span key={letter}>{letter}</span>)}</div>
                   <div>
                     {Array.from({ length: 25 }, (_, index) => {
                       const layout = cardLayoutFor(cardDraft);
-                      const allowed = layout.type === "classic-5x5" || layout.rows === 5 && layout.columns === 5
-                        ? true
-                        : layout.cells.some((cell) => cell.row * 5 + cell.column === index);
+                      const allowed = layout.cells.some((cell) => cell.row * 5 + cell.column === index);
                       const free = index === 12 && layout.type === "classic-5x5" && cardDraft.grid[index] === 0;
+                      if (editingCardShape && layout.type !== "classic-5x5") return (
+                        <button aria-label={`Casilla ${index + 1}`} aria-pressed={allowed} className={`shape-cell ${allowed ? "active" : ""}`} key={index} onClick={() => toggleCardDraftShapeCell(index)} type="button">
+                          {allowed ? cardDraft.grid[index] || <Check size={18} /> : "·"}
+                        </button>
+                      );
                       return <input
                         aria-label={`Casilla ${index + 1}`}
                         className={free ? "free" : ""}
@@ -2796,7 +3447,10 @@ export default function GameConsole() {
                         key={index}
                         max="90"
                         min="1"
-                        onChange={(event) => setCardDraft((current) => current ? { ...current, grid: current.grid.map((value, cell) => cell === index ? Number(event.target.value.replace(/\D/g, "").slice(0, 2) || 0) : value) } : current)}
+                        onChange={(event) => {
+                          const next = Number(event.currentTarget.value.replace(/\D/g, "").slice(0, 2) || 0);
+                          setCardDraft((current) => current ? { ...current, grid: current.grid.map((value, cell) => cell === index ? next : value) } : current);
+                        }}
                         placeholder={free ? "LIBRE" : allowed ? "—" : "·"}
                         value={free ? "LIBRE" : cardDraft.grid[index] || ""}
                       />;
@@ -2804,7 +3458,7 @@ export default function GameConsole() {
                   </div>
                 </div>
               </div>
-              <p className="card-editor-help">Si el cartón fue clasificado como Sonrisa por error, selecciona «Tradicional 5×5» y completa las 25 casillas. Las casillas vacías de formatos adicionales quedan protegidas para no alterar su figura.</p>
+              <p className="card-editor-help">{cardDraft.layout?.type === "classic-5x5" ? "Completa las 25 casillas del cartón tradicional; el centro puede quedar libre." : `Ingresa solo los números impresos de «${cardDraft.layout?.name ?? "la forma seleccionada"}». Las casillas fuera de la figura permanecen vacías.`}</p>
               <footer><button className="ghost-button" onClick={() => setCardDraft(null)} type="button">Cancelar</button><button className="primary-button" onClick={() => void saveCardEdit()} type="button"><Check size={17} /> Guardar corrección</button></footer>
             </motion.section>
           </motion.div>
@@ -2831,6 +3485,29 @@ export default function GameConsole() {
           </motion.div>
         )}
 
+        {editingMembership && (
+          <motion.div animate={{ opacity: 1 }} className="modal-backdrop" exit={{ opacity: 0 }} initial={{ opacity: 0 }}>
+            <motion.section animate={{ opacity: 1, scale: 1, y: 0 }} aria-labelledby="membership-edit-title" aria-modal="true" className="modal small-modal membership-edit-modal" exit={{ opacity: 0, scale: 0.98, y: 12 }} initial={{ opacity: 0, scale: 0.98, y: 12 }} role="dialog">
+              <header><div><span className="eyebrow">ADMINISTRACIÓN DE CUENTA</span><h2 id="membership-edit-title">Editar usuario</h2></div><button aria-label="Cerrar edición" className="icon-button" onClick={() => setEditingMembership(null)} type="button"><X size={19} /></button></header>
+              <div className="membership-edit-identity"><UserRound size={17} /><div><strong>{editingMembership.email}</strong><small>El correo de Google no se puede cambiar desde aquí.</small></div></div>
+              <form className="membership-edit-fields" onSubmit={(event) => { event.preventDefault(); void saveMembershipEdit(); }}>
+                <label>Nombre completo<input autoComplete="name" onChange={(event) => setMembershipEditDraft((current) => ({ ...current, name: event.target.value }))} required value={membershipEditDraft.name} /></label>
+                <div className="form-row">
+                  <label>Plan<select onChange={(event) => setMembershipEditDraft((current) => ({ ...current, plan: event.target.value as Membership["plan"] }))} value={membershipEditDraft.plan}><option value="monthly">1 mes · $10</option><option value="six-months">6 meses · $50</option><option value="annual">1 año · $80</option></select></label>
+                  <label>Vigencia hasta<input onChange={(event) => setMembershipEditDraft((current) => ({ ...current, expiresAt: event.target.value }))} type="date" value={membershipEditDraft.expiresAt} /></label>
+                </div>
+                <label>Número de comprobante<input autoComplete="off" onChange={(event) => setMembershipEditDraft((current) => ({ ...current, receiptNumber: event.target.value }))} value={membershipEditDraft.receiptNumber} /></label>
+                <div className="form-row">
+                  <label>WhatsApp<input autoComplete="tel" onChange={(event) => setMembershipEditDraft((current) => ({ ...current, phone: event.target.value }))} value={membershipEditDraft.phone} /></label>
+                  <label>Canal de contacto<select onChange={(event) => setMembershipEditDraft((current) => ({ ...current, contactChannel: event.target.value as MembershipEditDraft["contactChannel"] }))} value={membershipEditDraft.contactChannel}><option value="email">Correo</option><option value="whatsapp">WhatsApp</option></select></label>
+                </div>
+                <label className="membership-edit-notifications"><input checked={membershipEditDraft.renewalNotificationsEnabled} onChange={(event) => setMembershipEditDraft((current) => ({ ...current, renewalNotificationsEnabled: event.target.checked }))} type="checkbox" /><span>Permitir avisos de renovación por correo</span></label>
+                <footer><button className="ghost-button" onClick={() => setEditingMembership(null)} type="button">Cancelar</button><button className="primary-button" disabled={membershipEditBusy} type="submit"><Check size={16} /> {membershipEditBusy ? "Guardando…" : "Guardar cambios"}</button></footer>
+              </form>
+            </motion.section>
+          </motion.div>
+        )}
+
         {winnerModal.length > 0 && (
           <motion.div animate={{ opacity: 1 }} className="modal-backdrop winner-backdrop" exit={{ opacity: 0 }} initial={{ opacity: 0 }}>
             <motion.section animate={{ opacity: 1, scale: 1, y: 0 }} className="winner-modal" exit={{ opacity: 0, scale: 0.92, y: 24 }} initial={{ opacity: 0, scale: 0.92, y: 24 }}>
@@ -2838,16 +3515,26 @@ export default function GameConsole() {
               <span className="winner-trophy"><Trophy size={38} /></span>
               <span className="eyebrow">VALIDACIÓN COMPLETA</span>
               <h2>¡BINGO!</h2>
-              <p>{winnerModal.length > 1 ? `Existen ${winnerModal.length} cartones ganadores.` : "Tenemos un cartón ganador."}</p>
-              <div className="winner-details">
-                {winnerModal.map((winner) => {
-                  const card = state.cards.find((item) => item.id === winner.cardId);
+              <p>{`Se detectaron ${winnerModal.length} bingo${winnerModal.length === 1 ? "" : "s"} en ${new Set(winnerModal.map((winner) => winner.cardId)).size} cartón${new Set(winnerModal.map((winner) => winner.cardId)).size === 1 ? "" : "es"}.`}</p>
+              <div className={`winner-details ${new Set(winnerModal.map((winner) => winner.cardId)).size === 1 ? "single-winner" : "multiple-winners"}`}>
+                {[...new Set(winnerModal.map((winner) => winner.cardId))].map((cardId) => {
+                  const cardWinners = winnerModal.filter((winner) => winner.cardId === cardId);
+                  const firstWinner = cardWinners[0];
+                  const card = state.cards.find((item) => item.id === cardId);
+                  const winningPatterns = cardWinners.map((winner) => availablePatterns.find((pattern) => pattern.id === winner.patternId)).filter((pattern): pattern is BingoPattern => Boolean(pattern));
+                  const winningCells = [...new Set(winningPatterns.flatMap((pattern) => pattern.cells))];
+                  const combinedPattern = winningPatterns.length
+                    ? { ...winningPatterns[0], name: cardWinners.map((winner) => winner.patternName).join(" + "), cells: winningCells, variants: [winningCells] }
+                    : undefined;
                   return (
-                    <div key={winner.id}>
-                      <span>#{winner.cardNumber}</span>
-                      <div><strong>{winner.patternName}</strong><small>{card?.sourceFile} {card?.sourcePage ? `· página ${card.sourcePage}` : "· ingreso manual"}</small></div>
-                      <time>{new Date(winner.validatedAt).toLocaleTimeString("es-EC")}</time>
-                    </div>
+                    <article className="winner-ticket" key={cardId}>
+                      <header>
+                        <div><span>CARTÓN GANADOR</span><strong>{card ? cardNumberLabel(card) : `#${firstWinner.cardNumber}`}</strong><small>{card?.sourceFile ?? "Cartón"}{card?.sourcePage ? ` · página ${card.sourcePage}` : " · ingreso manual"}</small></div>
+                        <time>{new Date(firstWinner.validatedAt).toLocaleTimeString("es-EC")}</time>
+                      </header>
+                      {card && <div className="winner-ticket-board"><BingoGrid called={called} compact grid={card.grid} layout={card.layout} pattern={combinedPattern} /></div>}
+                      <div className="winner-ticket-patterns"><span>FORMA{cardWinners.length > 1 ? "S" : ""} GANADORA{cardWinners.length > 1 ? "S" : ""}</span>{cardWinners.map((winner) => <b key={winner.id}>{winner.patternName}</b>)}</div>
+                    </article>
                   );
                 })}
               </div>
@@ -2895,7 +3582,7 @@ export default function GameConsole() {
               </section>
               <section><span className="settings-label">COMPORTAMIENTO</span><label className="setting-row"><span><Volume2 size={18} /></span><div><strong>Sonidos</strong><small>Bolillas y anuncio de ganador</small></div><input checked={sound} onChange={(event) => setSound(event.target.checked)} type="checkbox" /></label><label className="setting-row"><span><Pause size={18} /></span><div><strong>Pausa automática</strong><small>Detener al detectar un bingo</small></div><input checked={game.autoPause} onChange={(event) => void updateAutoPause(event.target.checked)} type="checkbox" /></label></section>
               <section className="system-status"><span className="settings-label">ESTADO DEL SISTEMA</span><div><ShieldCheck size={20} /><p><strong>Todo operativo</strong><small>Datos persistentes y validación en tiempo real.</small></p></div></section>
-              <section><span className="settings-label">CUENTA</span><div className="account-summary"><UserRound size={18} /><div><strong>{authUser?.email || "Modo demo"}</strong><small>{state.access.role === "admin" ? "Administrador" : demoMode ? "Demostración" : "Usuario aprobado"}</small></div></div><button className="secondary-button account-signout" onClick={() => demoMode ? (setDemoMode(false), setState(null), setAccess(null)) : void supabase.auth.signOut()} type="button">Cerrar sesión</button></section>
+              <section><span className="settings-label">CUENTA</span><div className="account-summary"><UserRound size={18} /><div><strong>{authUser?.email || "Cuenta"}</strong><small>{state.access.role === "admin" ? "Administrador" : demoMode ? "Cuenta demo · máximo 10 bolillas por jugada" : "Membresía activa"}</small></div></div><button className="secondary-button account-signout" onClick={() => authUser ? void supabase.auth.signOut() : (setDemoMode(false), setState(null), setAccess(null))} type="button">Cerrar sesión</button></section>
             </motion.aside>
           </>
         )}

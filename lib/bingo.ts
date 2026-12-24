@@ -1,4 +1,4 @@
-export type CardStatus = "active" | "void";
+export type CardStatus = "active" | "inactive" | "void";
 export type GameStatus = "ready" | "running" | "paused" | "finished";
 export type CardType =
   | "classic-5x5"
@@ -31,16 +31,26 @@ export interface CardLayout {
   columns: number;
   cells: CardCellPosition[];
   cellShape?: "square" | "circle" | "diamond";
+  /** Explicit classification chosen by a person; metadata must not override it. */
+  manualOverride?: boolean;
+  /** A shape explicitly drawn by the user, not inferred from its numbers. */
+  freeForm?: boolean;
 }
 
 export interface BingoCard {
   id: string;
   gameId?: string;
+  /** Printed ticket number/label read from its source PDF, separate from the unique app ID. */
+  printedNumber?: string;
   number: string;
   serial?: string;
   grid: number[];
   sourceFile: string;
+  sourceSeller?: string;
+  sourceDistributor?: string;
   sourcePage: number;
+  /** 1-based position of this card among the cards detected on its source page. */
+  sourceCardIndex?: number;
   status: CardStatus;
   layout?: CardLayout;
   reviewStatus?: CardReviewStatus;
@@ -65,9 +75,8 @@ export interface BingoPattern {
 export type PatternPlayTarget = "numbers" | "classic-5x5";
 
 export function defaultPatternPlayTargets(pattern: BingoPattern): PatternPlayTarget[] {
-  return normalizePatternCategory(pattern).toLocaleLowerCase("es") === "números" ||
-    normalizePatternCategory(pattern).toLocaleLowerCase("es") === "numeros"
-    ? ["numbers", "classic-5x5"]
+  return isNumberPattern(pattern)
+    ? ["numbers"]
     : [];
 }
 
@@ -117,7 +126,7 @@ export interface Membership {
   email: string;
   name: string;
   plan: "monthly" | "six-months" | "annual";
-  status: "pending" | "approved" | "rejected" | "expired";
+  status: "pending" | "approved" | "rejected" | "expired" | "suspended";
   requestedAt: string;
   approvedAt?: string | null;
   expiresAt?: string | null;
@@ -126,6 +135,7 @@ export interface Membership {
   contactChannel?: "email" | "whatsapp";
   activationCode?: string | null;
   phone?: string;
+  renewalNotificationsEnabled?: boolean;
 }
 
 export interface AccessState {
@@ -134,6 +144,10 @@ export interface AccessState {
   email: string;
   reason?: string;
   membership?: Membership | null;
+  membershipRequired?: boolean;
+  membershipStatus?: "none" | "pending" | "rejected" | "expired" | "approved" | "suspended";
+  demoDrawsUsed?: number;
+  demoDrawLimit?: number;
 }
 
 export interface AppState {
@@ -145,6 +159,8 @@ export interface AppState {
   disabledPatternIds: string[];
   deletedPatternIds: string[];
   patternTargets?: Record<string, PatternPlayTarget[]>;
+  /** IDs from the shared developer-published pattern catalog. */
+  globalPatternIds?: string[];
   files: ImportedFile[];
   access: AccessState;
   memberships?: Membership[];
@@ -201,7 +217,7 @@ const CARD_LAYOUTS: Record<Exclude<CardType, "custom">, CardLayout> = {
       { row: 1, column: 0 }, { row: 1, column: 1 }, { row: 1, column: 2 }, { row: 1, column: 3 }, { row: 1, column: 4 },
       { row: 2, column: 2 },
       { row: 3, column: 2 },
-      { row: 4, column: 2 }, { row: 4, column: 3 }, { row: 4, column: 4 },
+      { row: 4, column: 1 }, { row: 4, column: 2 }, { row: 4, column: 3 },
     ],
   },
   "yapa-3x3": {
@@ -355,6 +371,37 @@ type CardLayoutMetadata = Pick<BingoCard, "grid" | "layout"> &
   Partial<Pick<BingoCard, "serial" | "sourceFile">>;
 
 /**
+ * Recognize a traditional B-I-N-G-O ticket from its cells, not its filename.
+ * Scans usually encode the free center as 0; tolerate a few unread cells but
+ * require enough column-valid numbers that sparse number/additional figures
+ * cannot be mistaken for a full 5x5 ticket.
+ */
+export function isTraditionalBingoGrid(grid: number[]) {
+  if (grid.length !== 25) return false;
+
+  const ranges = [
+    [1, 15],
+    [16, 30],
+    [31, 45],
+    [46, 60],
+    [61, 75],
+  ] as const;
+  const seen = new Set<number>();
+  const validByColumn = Array.from({ length: 5 }, () => 0);
+
+  grid.forEach((value, index) => {
+    if (value === 0) return;
+    if (!Number.isInteger(value) || value < 1 || value > 75 || seen.has(value)) return;
+    seen.add(value);
+    const column = index % 5;
+    const [minimum, maximum] = ranges[column];
+    if (value >= minimum && value <= maximum) validByColumn[column] += 1;
+  });
+
+  return seen.size >= 20 && validByColumn.every((count) => count >= 3);
+}
+
+/**
  * The 05:58 client did not send a `layout` object when saving an imported
  * card.  It did, however, preserve the detected form in `serial` (for
  * example, "Avión" or "Loco").  D1 used to fall back only by cell count,
@@ -372,7 +419,19 @@ function additionalLayoutFromMetadata(card: CardLayoutMetadata): CardLayout | nu
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
-  const has = (...tokens: string[]) => tokens.some((token) => metadata.includes(token));
+  const metadataWords = metadata.split(/[^a-z0-9]+/).filter(Boolean);
+  const containsTerm = (term: string) => {
+    const words = term
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+    return words.length > 0 && metadataWords.some((_, start) =>
+      words.every((word, offset) => metadataWords[start + offset] === word),
+    );
+  };
+  const has = (...tokens: string[]) => tokens.some(containsTerm);
 
   const sparseGrid = card.grid.length === 25 && card.grid.some((value) => value === 0);
   const occupied = card.grid.filter((value) => value !== 0).length;
@@ -408,7 +467,7 @@ function additionalLayoutFromMetadata(card: CardLayoutMetadata): CardLayout | nu
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase();
-    return metadata.includes(name) || (name === "cruz adicional" && metadata.includes("cruz"));
+    return containsTerm(name) || (name === "cruz adicional" && containsTerm("cruz"));
   });
   if (shape && shape.cells.length === occupied) {
     return {
@@ -461,15 +520,42 @@ function additionalLayoutFromMetadata(card: CardLayoutMetadata): CardLayout | nu
 }
 
 export function cardLayoutFor(card: CardLayoutMetadata): CardLayout {
+  const layout = card.layout;
+  const structurallyValidLayout = Boolean(
+    layout &&
+    Number.isInteger(layout.rows) && layout.rows > 0 &&
+    Number.isInteger(layout.columns) && layout.columns > 0 &&
+    Array.isArray(layout.cells) &&
+    layout.cells.every((cell) =>
+      Number.isInteger(cell.row) && Number.isInteger(cell.column) &&
+      cell.row >= 0 && cell.column >= 0 &&
+      cell.row < layout.rows && cell.column < layout.columns,
+    ) &&
+    new Set(layout.cells.map((cell) => `${cell.row}:${cell.column}`)).size === layout.cells.length,
+  );
+  // Explicitly selected number tickets must keep their numeric identity even
+  // when the digit shape occupies many cells and resembles a filled 5×5 grid.
+  if (layout?.manualOverride && structurallyValidLayout && /^(?:forma|n[uú]mero)\s*[1-9]$/i.test(layout.name.trim())) return layout;
+  // A real B-I-N-G-O grid remains a traditional 5x5 ticket even when its
+  // center is free (0), a previous manual correction mislabeled it, or legacy
+  // metadata calls it a number/additional form. This check must precede the
+  // manual override so a stale/incorrect saved type cannot leak 5x5 tickets
+  // into the number or additional-game pools. Sparse forms are intentionally
+  // left for metadata/layout classification and may still use manual edits.
+  if (layout?.freeForm && layout.manualOverride && layout.type === "custom" && structurallyValidLayout) return layout;
+  if (isTraditionalBingoGrid(card.grid)) return createCardLayout("classic-5x5");
+
+  // An explicit edit in the review/editor UI remains authoritative for
+  // nontraditional shapes. Otherwise old source labels such as
+  // "...-sonrisa" could silently change the user's selected type again when
+  // the API normalizes the card or reloads it from D1.
+  if (layout?.manualOverride && structurallyValidLayout) return layout;
+
   const metadataLayout = additionalLayoutFromMetadata(card);
   if (metadataLayout) return metadataLayout;
 
-  const layout = card.layout;
   if (
-    layout &&
-    layout.rows > 0 &&
-    layout.columns > 0 &&
-    Array.isArray(layout.cells) &&
+    structurallyValidLayout && layout &&
     (layout.cells.length === card.grid.length ||
       (card.grid.length === layout.rows * layout.columns &&
         layout.cells.length === card.grid.filter((value) => value !== 0).length))
@@ -547,12 +633,12 @@ const additionalGamePatterns: BingoPattern[] = ([
   ["pesa", "Pesa", [6, 8, 10, 12, 14, 16, 18]],
   ["rombo", "Rombo", [2, 6, 8, 10, 14, 16, 18, 22]],
   ["bomba", "Bomba", [0, 4, 7, 11, 13, 17, 20, 24]],
-  ["sonrisa", "Sonrisa", [1, 3, 5, 9, 21, 22, 23]],
-  ["mini-o", "Mini O", [1, 2, 3, 6, 8, 11, 12, 13]],
+  ["sonrisa", "Sonrisa", [1, 3, 10, 14, 21, 22, 23]],
+  ["mini-o", "Mini O", [6, 7, 8, 11, 13, 16, 17, 18]],
   ["perrito", "Perrito", [5, 6, 11, 13, 16, 17, 18, 21, 23]],
-  ["cruz-adicional", "Cruz adicional", [2, 5, 6, 7, 8, 9, 12, 17]],
+  ["cruz-adicional", "Cruz adicional", [2, 5, 6, 7, 8, 9, 17, 22]],
   ["mas", "Más", [2, 7, 10, 11, 13, 14, 17, 22]],
-  ["martillo", "Martillo", [3, 7, 10, 11, 13, 15, 16, 19]],
+  ["martillo", "Martillo", [3, 7, 10, 11, 13, 15, 16, 24]],
   // Formas numeradas que aparecen en las hojas adicionales del proveedor.
   // Se representan como una matriz de 5×5 para conservar las posiciones
   // vacías del PDF y permitir su verificación junto con el resto de figuras.
@@ -621,15 +707,16 @@ const letterGlyphs: Array<[string, readonly string[]]> = [
 ];
 
 const numberGlyphs: Array<[string, readonly string[]]> = [
-  ["1", ["..#..", ".##..", "..#..", "..#..", ".###."]],
+  // Printed provider sheets: the center contains the ticket logo, not a number.
+  ["1", ["..#..", ".##..", "#....", "..#..", "#####"]],
   ["2", [".###.", "#...#", "...#.", "..#..", "#####"]],
-  ["3", ["####.", "....#", ".###.", "....#", "####."]],
+  ["3", ["#####", "....#", "##.##", "....#", "#####"]],
   ["4", ["#..#.", "#..#.", "#####", "...#.", "...#."]],
-  ["5", ["#####", "#....", "####.", "....#", "####."]],
+  ["5", ["#####", "#....", "##.##", "....#", "#####"]],
   ["6", [".###.", "#....", "####.", "#...#", ".###."]],
   ["7", ["#####", "....#", "...#.", "..#..", ".#..."]],
   ["8", [".###.", "#...#", ".###.", "#...#", ".###."]],
-  ["9", [".###.", "#...#", ".####", "....#", ".###."]],
+  ["9", ["#####", "#...#", "##.##", "....#", "#####"]],
 ];
 
 const glyphPatterns: BingoPattern[] = [
@@ -862,6 +949,36 @@ export const BUILTIN_PATTERNS: BingoPattern[] = candidateBuiltinPatterns.filter(
   (pattern.category === "Números" && /^numero-[1-9]$/.test(pattern.id)),
 );
 
+/** Build an editable 5×5 ticket layout from a predefined glyph/form pattern. */
+export function createPatternCardLayout(pattern: BingoPattern, name = pattern.name): CardLayout {
+  const cells = [...new Set(pattern.cells)]
+    .filter((index) => Number.isInteger(index) && index >= 0 && index < 25)
+    .sort((a, b) => a - b)
+    .map((index) => ({ row: Math.floor(index / 5), column: index % 5 }));
+  return {
+    type: "custom",
+    name,
+    rows: 5,
+    columns: 5,
+    cells,
+    manualOverride: true,
+  };
+}
+
+/**
+ * Read a card value for a rendered layout cell. Imported cards normally store
+ * only their occupied values in layout order; manually corrected/custom cards
+ * can instead store a sparse full canvas (for example, a 5×5 Cruz). Support
+ * both representations so a saved correction renders in its actual position.
+ */
+export function cardValueAtLayoutCell(grid: number[], layout: CardLayout, cellIndex: number) {
+  const cell = layout.cells[cellIndex];
+  if (!cell) return 0;
+  const canvasGrid = grid.length === layout.rows * layout.columns && grid.length !== layout.cells.length;
+  const gridIndex = canvasGrid ? cell.row * layout.columns + cell.column : cellIndex;
+  return grid[gridIndex] ?? 0;
+}
+
 export const DEFAULT_PATTERN = BUILTIN_PATTERNS.find((pattern) => pattern.id === "blackout")!;
 
 export const COMPACT_CARD_PATTERN: BingoPattern = {
@@ -918,9 +1035,57 @@ export function normalizePatternCategory(pattern: BingoPattern) {
   return pattern.category;
 }
 
+/** Number glyphs are their own ticket format, never a 5×5 bingo pattern. */
+export function isNumberPattern(pattern: BingoPattern) {
+  const category = normalizePatternCategory(pattern).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+  return category === "numeros";
+}
+
 export function normalizeBingoPattern(pattern: BingoPattern): BingoPattern {
   const category = normalizePatternCategory(pattern);
   return category === pattern?.category ? pattern : { ...pattern, category };
+}
+
+/** Complete picker catalog for manual additional-card entry, including named ticket layouts. */
+export function manualAdditionalPatternCatalog(customPatterns: BingoPattern[] = []) {
+  const layoutPattern = (
+    type: Exclude<CardType, "classic-5x5" | "sabrosito-5" | "custom">,
+    id: string,
+    name: string,
+    omit?: (cell: CardCellPosition) => boolean,
+  ): BingoPattern => {
+    const layout = createCardLayout(type);
+    const rowOffset = Math.floor((5 - layout.rows) / 2);
+    const columnOffset = Math.floor((5 - layout.columns) / 2);
+    const cells = layout.cells
+      .filter((cell) => !omit?.(cell))
+      .map((cell) => (cell.row + rowOffset) * 5 + cell.column + columnOffset);
+    return {
+      id,
+      name,
+      description: `Todos los números impresos del juego ${name}.`,
+      color: "#d7ff3f",
+      category: "Juegos adicionales",
+      difficulty: "Especial",
+      cells,
+      variants: [cells],
+    };
+  };
+  const ticketLayouts: BingoPattern[] = [
+    layoutPattern("linea-5", "manual-layout-linea-5", "Línea (16 números)"),
+    layoutPattern("loco-11", "manual-layout-loco-10", "Loco (10 números)", (cell) => cell.row === 2 && cell.column === 2),
+    layoutPattern("yapa-3x3", "manual-layout-yapa-3x3", "Yapa 3×3"),
+    layoutPattern("eche-leche-7", "manual-layout-eche-leche-7", "Eche leche (7 números)"),
+    layoutPattern("bom-bom-8", "manual-layout-bom-bom-8", "Bom bom bum (8 números)"),
+    layoutPattern("keke-keke-6", "manual-layout-keke-keke-6", "Keke Keke (6 números)"),
+  ];
+  const unique = new Map<string, BingoPattern>();
+  for (const source of [...BUILTIN_PATTERNS, ...additionalGamePatterns, ...ticketLayouts, ...customPatterns]) {
+    const pattern = normalizeBingoPattern(source);
+    if (normalizePatternCategory(pattern).toLocaleLowerCase("es") !== "juegos adicionales") continue;
+    if (!unique.has(pattern.id)) unique.set(pattern.id, pattern);
+  }
+  return [...unique.values()];
 }
 
 /**
@@ -932,11 +1097,20 @@ export function additionalPatternForCard(
   card: Pick<BingoCard, "grid" | "layout"> & Partial<Pick<BingoCard, "serial" | "sourceFile">>,
   candidates: BingoPattern[] = BUILTIN_PATTERNS,
 ) {
-  if (card.grid.length !== 25) return null;
   const layout = cardLayoutFor(card);
+  if (layout.freeForm) return null;
   // A regular 5×5 ticket may have a free square. Never reinterpret it as an
   // additional sheet based only on the positions of zero-valued cells.
   if (layout.type === "classic-5x5") return null;
+  // Number sheets have their own identity even if a historical additional
+  // pattern happens to have the same outline.
+  if (/^(?:forma|n[uú]mero)\s*[1-9]$/i.test(layout.name.trim())) return null;
+  const named = candidates.find((pattern) =>
+    normalizePatternCategory(pattern) === "Juegos adicionales" &&
+    normalizedPatternText(pattern.name) === normalizedPatternText(layout.name),
+  );
+  if (named) return named;
+  if (card.grid.length !== 25) return null;
   const occupied = card.grid
     .map((value, index) => (value > 0 ? index : -1))
     .filter((index) => index >= 0);
@@ -951,50 +1125,88 @@ export function additionalPatternForCard(
 function completionPatternFor(card: BingoCard): BingoPattern {
   const layout = cardLayoutFor(card);
   if (layout.type === "sabrosito-5") return COMPACT_CARD_PATTERN;
-  const cells = card.grid
-    .map((value, index) => (value > 0 ? index : -1))
-    .filter((index) => index >= 0);
+  // Special tickets use layout indices for both drawing and validation.
+  // A missing OCR value remains required rather than silently disappearing.
+  const cells = layout.cells.map((_, index) => index).filter((index) => {
+    const cell = layout.cells[index];
+    const numberSheetLogo = /^(?:forma|n[uú]mero)\s*[1-9]$/i.test(layout.name.trim()) &&
+      cell.row === 2 && cell.column === 2 && cardValueAtLayoutCell(card.grid, layout, index) === 0;
+    return !numberSheetLogo;
+  });
   const name = layout.type === "yapa-3x3" ? "Yapa completa" : `${layout.name} completo`;
   return {
-    id: `${layout.type}-completo`,
+    id: layout.freeForm ? `forma-libre-${layout.name}-${layout.cells.map((cell) => `${cell.row}${cell.column}`).join("")}` : `${layout.type}-completo`,
     name,
     description: `Todos los números del ${layout.name}.`,
     color: "#d7ff3f",
     category: "Especial",
     difficulty: "Media",
     cells,
-    variants: [cells],
+    variants: ticketCompletionVariants(layout, cells),
   };
 }
 
+function ticketCompletionVariants(_layout: CardLayout, cells: number[]): number[][] {
+  // All dedicated additional tickets win only when every printed number
+  // in that ticket's own shape has been called. Classic 5×5 line patterns
+  // keep their independent line-by-line rule in the classic-card path.
+  return [cells];
+}
+
+function completeSpecialPattern(card: BingoCard, pattern: BingoPattern): BingoPattern {
+  const layout = cardLayoutFor(card);
+  const cells = layout.cells.map((_, index) => index);
+  return { ...pattern, cells, variants: ticketCompletionVariants(layout, cells) };
+}
+
+/**
+ * A "Números" ticket is a printed figure, not a subset to be overlaid on a
+ * 5×5 card. Its matching pattern keeps the figure identity for reporting,
+ * while the required cells are every readable cell on that ticket.
+ */
+function completeNumberTicketPattern(card: BingoCard, activePattern: BingoPattern): BingoPattern {
+  const completion = completionPatternFor(card);
+  return {
+    ...activePattern,
+    description: `Completa todos los números de la ${cardLayoutFor(card).name}.`,
+    cells: completion.cells,
+    variants: [completion.cells],
+  };
+}
+
+function unavailablePatternFor(card: BingoCard): BingoPattern {
+  return { ...completionPatternFor(card), variants: [[]] };
+}
+
 export function patternForCard(card: BingoCard, activePattern: BingoPattern) {
+  if (cardLayoutFor(card).freeForm) return completionPatternFor(card);
   const normalizedActive = normalizeBingoPattern(activePattern);
   const additional = additionalPatternForCard(card, [
     ...BUILTIN_PATTERNS,
     normalizedActive,
   ]);
-  if (additional) return normalizeBingoPattern(additional);
+  if (additional) return completeSpecialPattern(card, normalizeBingoPattern(additional));
   const numberTicket = isNumberPatternCard(card);
   if (numberTicket) {
-    const targets = activePattern.playOn ?? defaultPatternPlayTargets(activePattern);
-    if (!targets.includes("numbers") || !numberPatternMatchesTicket(activePattern, card)) {
-      return { ...completionPatternFor(card), variants: [[]] };
+    const targets = normalizedActive.playOn ?? defaultPatternPlayTargets(normalizedActive);
+    if (!isNumberPattern(normalizedActive) || !targets.includes("numbers") || !numberPatternMatchesTicket(normalizedActive, card)) {
+      return unavailablePatternFor(card);
     }
-    const layout = cardLayoutFor(card);
-    const indexByCell = new Map(layout.cells.map((cell, index) => [cell.row * 5 + cell.column, index]));
-    const variants = (activePattern.variants.length ? activePattern.variants : [activePattern.cells])
-      .map((variant) => variant.map((cell) => indexByCell.get(cell)).filter((cell): cell is number => cell !== undefined));
-    return { ...activePattern, variants: variants.length ? variants : [card.grid.map((_, index) => index)] };
+    return completeNumberTicketPattern(card, normalizedActive);
   }
-  if (normalizePatternCategory(activePattern) === "Números" || normalizePatternCategory(activePattern) === "Numeros") {
-    const targets = activePattern.playOn ?? defaultPatternPlayTargets(activePattern);
-    if (!targets.includes("classic-5x5")) return { ...completionPatternFor(card), variants: [[]] };
+  // A number figure can also be selected as a pattern for classic 5×5 cards;
+  // in that case it uses the exact cells of the selected glyph.
+  if (isNumberPattern(normalizedActive)) {
+    const targets = normalizedActive.playOn ?? defaultPatternPlayTargets(normalizedActive);
+    if (isClassicCard(card) && targets.includes("classic-5x5")) return normalizedActive;
+    return unavailablePatternFor(card);
   }
   return isClassicCard(card) ? normalizedActive : completionPatternFor(card);
 }
 
 export function isNumberPatternCard(card: BingoCard) {
   if (isClassicCard(card)) return false;
+  if (cardLayoutFor(card).freeForm) return false;
   return /^(?:forma|n[uú]mero)\s*[1-9]$/i.test(cardLayoutFor(card).name.trim());
 }
 
@@ -1030,7 +1242,7 @@ export function patternsForCard(
       (normalizePatternCategory(pattern) === "Juegos adicionales" &&
         pattern.cells.length === additional.cells.length &&
         patternCellsKey(pattern.cells) === patternCellsKey(additional.cells)),
-    );
+    ).map((pattern) => completeSpecialPattern(card, pattern));
   }
   if (isNumberPatternCard(card)) {
     return normalizedActivePatterns.filter((pattern) =>
@@ -1043,8 +1255,8 @@ export function patternsForCard(
   return isClassicCard(card)
     ? normalizedActivePatterns.filter((pattern) => {
         const category = normalizePatternCategory(pattern).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-        // Additional game sheets and Sabrositos never run on a traditional
-        // ticket. Letter and number figures remain selectable 5×5 wins.
+        // Additional game sheets, Sabrositos, and numeric forms never run on
+        // a traditional ticket. Numeric forms may be enabled explicitly.
         const numeric = category === "numeros" || category === "números";
         const targets = pattern.playOn ?? defaultPatternPlayTargets(pattern);
         return pattern.id !== COMPACT_CARD_PATTERN.id &&
@@ -1053,6 +1265,21 @@ export function patternsForCard(
           (!numeric || targets.includes("classic-5x5"));
       })
     : [completionPatternFor(card)];
+}
+
+/**
+ * Patterns used only by the live tracking panel. A special ticket remains a
+ * useful candidate even when its optional pattern is disabled: the panel must
+ * still show how close that ticket is to completing its own game. This does
+ * not enable the pattern for winner validation.
+ */
+export function liveTrackingPatternsForCard(
+  card: BingoCard,
+  activePatterns: BingoPattern[],
+) {
+  const applicable = patternsForCard(card, activePatterns);
+  if (applicable.length) return applicable;
+  return isClassicCard(card) ? [] : [completionPatternFor(card)];
 }
 
 export function getActivePattern(game: Game, customPatterns: BingoPattern[]) {
@@ -1076,9 +1303,12 @@ export function getActivePattern(game: Game, customPatterns: BingoPattern[]) {
 
 export function cardProgress(card: BingoCard, called: Set<number>, pattern: BingoPattern) {
   const cardPattern = patternForCard(card, pattern);
+  const layout = cardLayoutFor(card);
+  const valueAt = (cell: number) => layout.type === "classic-5x5"
+    ? card.grid[cell] : cardValueAtLayoutCell(card.grid, layout, cell);
   const results = cardPattern.variants.map((variant) => {
-    const required = variant.filter((cell) => card.grid[cell] !== 0);
-    const completed = required.filter((cell) => called.has(card.grid[cell])).length;
+    const required = layout.type === "classic-5x5" ? variant.filter((cell) => valueAt(cell) !== 0) : variant;
+    const completed = required.filter((cell) => valueAt(cell) > 0 && called.has(valueAt(cell))).length;
     return {
       completed,
       total: required.length,
@@ -1092,11 +1322,57 @@ export function cardProgress(card: BingoCard, called: Set<number>, pattern: Bing
   };
 }
 
+/**
+ * The live dashboard shows a larger set of the strongest cards and supplements
+ * it with close Sabrosito/additional cards, so special formats aren't hidden
+ * by a large pile of traditional 5×5 cards. Ranked order is preserved.
+ */
+export function selectLiveTrackingCards<T extends { card: BingoCard; progress: number }>(
+  ranked: T[],
+  topLimit = 24,
+  nearProgress = 0.4,
+  perSpecialTypeLimit = 50,
+) {
+  const selected = new Set(ranked.slice(0, topLimit).map(({ card }) => card.id));
+  let sabrositoCount = 0;
+  let additionalCount = 0;
+  let numberFormCount = 0;
+  for (const candidate of ranked) {
+    const layout = cardLayoutFor(candidate.card);
+    // Every non-traditional ticket is its own game and must remain visible in
+    // the live panel from the start of the round, even before any ball has
+    // been called. Only the large traditional 5x5 pool uses the proximity
+    // threshold to keep the panel compact for very large games.
+    if (isClassicCard(candidate.card) && candidate.progress < nearProgress) continue;
+    if (layout.type === "sabrosito-5") {
+      if (sabrositoCount < perSpecialTypeLimit) {
+        selected.add(candidate.card.id);
+        sabrositoCount += 1;
+      }
+    } else if (isNumberPatternCard(candidate.card)) {
+      if (numberFormCount < perSpecialTypeLimit) {
+        selected.add(candidate.card.id);
+        numberFormCount += 1;
+      }
+    } else if (!isClassicCard(candidate.card)) {
+      if (additionalCount < perSpecialTypeLimit) {
+        selected.add(candidate.card.id);
+        additionalCount += 1;
+      }
+    }
+  }
+  return ranked.filter(({ card }) => selected.has(card.id));
+}
+
 export function isWinningCard(card: BingoCard, called: Set<number>, pattern: BingoPattern) {
   if (card.status !== "active") return false;
   const cardPattern = patternForCard(card, pattern);
+  if (!isClassicCard(card)) {
+    const progress = cardProgress(card, called, cardPattern);
+    return progress.total > 0 && progress.completed === progress.total;
+  }
   return cardPattern.variants.some((variant) =>
-    variant.every((cell) => card.grid[cell] === 0 || called.has(card.grid[cell])),
+    variant.length > 0 && variant.every((cell) => card.grid[cell] === 0 || called.has(card.grid[cell])),
   );
 }
 
@@ -1117,9 +1393,17 @@ export function validateBingoCard(card: Pick<BingoCard, "grid" | "layout">) {
   const errors: string[] = [];
   const layout = cardLayoutFor(card);
   const occupiedCells = card.grid.filter((number) => number !== 0).length;
+  // Some saved/manual numeric-pattern records keep only the digit as their
+  // display name (for example “1”), while imported ones use “Número 1”.
+  // Both represent the same number form and must allow a free center when
+  // that center is one of the selected cells.
+  const numberShape = /^(?:(?:forma|n[uú]mero)\s*)?[1-9]$/i.test(layout.name.trim());
+  const freeNumberCenter = layout.type === "custom" && numberShape &&
+    layout.cells.some((cell) => cell.row === 2 && cell.column === 2) &&
+    card.grid.length === 25 && card.grid[12] === 0;
   const compactSparseGrid =
     card.grid.length === layout.rows * layout.columns &&
-    layout.cells.length === occupiedCells;
+    layout.cells.length === occupiedCells + (freeNumberCenter ? 1 : 0);
   if (card.grid.length !== layout.cells.length && !compactSparseGrid) {
     errors.push("La cantidad de casillas no coincide con la estructura del cartón.");
   }
@@ -1135,6 +1419,23 @@ export function validateBingoCard(card: Pick<BingoCard, "grid" | "layout">) {
     )
   ) {
     errors.push("La posición de una casilla no coincide con la estructura del cartón.");
+  }
+  const layoutIndexes = layout.cells.map((cell) => cell.row * layout.columns + cell.column);
+  if (new Set(layoutIndexes).size !== layoutIndexes.length) {
+    errors.push("La estructura del cartón contiene casillas duplicadas.");
+  }
+  if (layout.manualOverride && layout.type === "custom" && layout.rows === 5 && layout.columns === 5) {
+    if (card.grid.length !== 25) {
+      errors.push("La forma personalizada debe conservar la cuadrícula de 25 casillas.");
+    } else {
+      const active = new Set(layoutIndexes);
+      if (layoutIndexes.some((index) => card.grid[index] <= 0 && !(index === 12 && freeNumberCenter))) {
+        errors.push("Completa todos los números impresos de la forma seleccionada.");
+      }
+      if (card.grid.some((value, index) => !active.has(index) && value !== 0)) {
+        errors.push("Hay números fuera de las casillas impresas de la forma seleccionada.");
+      }
+    }
   }
   const zeroIndexes = card.grid
     .map((number, index) => (number === 0 ? index : -1))
