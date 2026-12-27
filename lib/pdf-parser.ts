@@ -292,7 +292,8 @@ export function isLineLocoTicketSheetHeading(text: string, width: number, height
   // “jugamos/hojas” masthead. A regular 5×5 promotion may mention Línea or
   // Loco, but should never be routed through these fixed ticket regions.
   return compact.includes("linea") && compact.includes("loco") &&
-    /10n(?:u|i|1|l)?mer/.test(compact) && compact.includes("hojasde");
+    // Scanned headers commonly read “10 Números” as “10 Nameros”.
+    /10n(?:u|a|i|1|l)?mer/.test(compact) && compact.includes("hojasde");
 }
 
 function countGridValues(cards: BingoCard[]) {
@@ -3665,12 +3666,16 @@ async function recognizeAnchoredSheetCards(
       ? index === 0
         ? specialCardDefinitions.find((candidate) => candidate.layout.type === "linea-5")
         : {
-            layout: createCardLayout("loco-11"),
-            // “LOCO AQUÍ” occupies the center cell as a label, not as a
-            // number. Keep its physical position in the 5×5 card and mark
-            // it free so the ten printed numbers are the winning condition.
+            // The center says “LOCO AQUÍ”; it is not a playable number.
+            // Preserve the printed positions while requiring only the ten balls.
+            layout: {
+              ...createCardLayout("loco-11"),
+              type: "loco-10",
+              name: "Llena el loco (10 números)",
+              manualOverride: true,
+              cells: createCardLayout("loco-11").cells.filter((cell) => cell.row !== 2 || cell.column !== 2),
+            },
             rowLengths: [1, 5, 0, 1, 3],
-            freeIndexes: [6],
           }
       : undefined;
     const definition: SpecialCardDefinition | undefined = numberCells
@@ -3709,7 +3714,11 @@ async function recognizeAnchoredSheetCards(
     const genericCoordinates = activeCells.map(({ row, column }) =>
       additionalOcrCellCenter(layout.name, row, column, layout.rows, layout.columns),
     );
-    const coordinates = kind === "additional"
+    const coordinates = kind === "line-loco"
+      // These two tickets occupy actual equal-width 5×5 cells. The generic
+      // sparse-form offsets shift the crop into neighboring rows on this sheet.
+      ? activeCells.map(({ row, column }) => normalizedCellCenter(row, column, 5, 5))
+      : kind === "additional"
       ? additionalSheetCellCenters(layout.name) ?? genericCoordinates
       : layout.cells
       .filter((_, cellIndex) => !free.has(cellIndex))
@@ -3735,13 +3744,13 @@ async function recognizeAnchoredSheetCards(
       // Number sheets require the complete two-digit value in every printed
       // cell. Batch OCR can confidently return a clipped digit, so verify
       // these cells individually even when the batch result looks plausible.
-      if (kind !== "number" && !shouldRetryBatchedCardCell(kind, batchedValue.value, batchedValue.confidence)) {
+      if (kind === "additional" && !shouldRetryBatchedCardCell(kind, batchedValue.value, batchedValue.confidence)) {
         matrix[cell.row][cell.column] = batchedValue.value;
         continue;
       }
       const bingoColumnRanges: [number, number][] = [[1, 15], [16, 30], [31, 45], [46, 60], [61, 75]];
       const reading = await readNumber(rect.x / source.width + x * rect.width / source.width,
-        rect.y / source.height + y * rect.height / source.height, size, kind === "number"
+        rect.y / source.height + y * rect.height / source.height, size, kind === "number" || kind === "line-loco"
           ? { allowedRange: bingoColumnRanges[cell.column], verifyShortRead: true, cellSize: [rect.width / 5, rect.height / 5] }
           : { verifyShortRead: true, aggressive: true });
       matrix[cell.row][cell.column] = reading.value;
@@ -3762,7 +3771,7 @@ async function recognizeAnchoredSheetCards(
           rect.x / source.width + x * rect.width / source.width,
           rect.y / source.height + y * rect.height / source.height,
           size,
-          kind === "number"
+          kind === "number" || kind === "line-loco"
             ? { allowedRange: bingoColumnRanges[cell.column], preferGrayscale: true, cellSize: [rect.width / 5, rect.height / 5] }
             : { preferGrayscale: true, aggressive: true },
         );
@@ -3771,7 +3780,7 @@ async function recognizeAnchoredSheetCards(
         );
         const minValue = cell.column * 15 + 1;
         const maxValue = (cell.column + 1) * 15;
-        const inColumnRange = kind !== "number" || (retry.value >= minValue && retry.value <= maxValue);
+        const inColumnRange = (kind !== "number" && kind !== "line-loco") || (retry.value >= minValue && retry.value <= maxValue);
         if (retry.value && retry.value !== matrix[cell.row][cell.column] && !usedElsewhere && inColumnRange && retry.confidence >= 65 && !retry.uncertain) {
           matrix[cell.row][cell.column] = retry.value;
           uncertainCells.delete(cellIndex);
@@ -3953,7 +3962,7 @@ async function recognizeSabrositoCards(
   return cardsFromDetectedGrids(detected, fileName, pageNumber);
 }
 
-async function runOcrCanvas(
+export async function runOcrCanvas(
   canvas: HTMLCanvasElement,
   worker: OcrWorker,
   fileName: string,
@@ -4546,7 +4555,7 @@ export async function parseBingoPdf(
               // Treat an empty card read with no extractable numbers as a
               // scanned page, even when that watermark layer has many items,
               // so visual frame detection can classify its Sabrositos.
-              forceFullPageOcr: shouldForceImagePageOcr({
+              forceFullPageOcr: !pageCards.length || shouldForceImagePageOcr({
                 hasTextItems: items.length > 0,
                 hasCards: pageCards.length > 0,
                 textNumberCount,

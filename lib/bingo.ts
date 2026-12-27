@@ -1389,6 +1389,22 @@ export function winningPatternsForCard(
   );
 }
 
+export function reviewExternalCard(
+  card: BingoCard,
+  called: Set<number>,
+  activePatterns: BingoPattern[],
+) {
+  const validationErrors = validateBingoCard(card);
+  const reviewNotes = card.reviewNotes ?? [];
+  const needsReview = validationErrors.length > 0 || reviewNotes.length > 0 || card.reviewStatus === "needs-review";
+  const applicablePatterns = patternsForCard(card, activePatterns);
+  const winningPatterns = needsReview ? [] : winningPatternsForCard(card, called, activePatterns);
+  const progress = applicablePatterns
+    .map((pattern) => ({ pattern, progress: cardProgress(card, called, pattern) }))
+    .sort((a, b) => b.progress.progress - a.progress.progress);
+  return { validationErrors, reviewNotes, needsReview, applicablePatterns, winningPatterns, progress };
+}
+
 export function validateBingoCard(card: Pick<BingoCard, "grid" | "layout">) {
   const errors: string[] = [];
   const layout = cardLayoutFor(card);

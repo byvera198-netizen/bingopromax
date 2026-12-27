@@ -67,6 +67,7 @@ import {
   liveTrackingPatternsForCard,
   manualAdditionalPatternCatalog,
   patternsForCard,
+  reviewExternalCard,
   selectLiveTrackingCards,
   defaultPatternPlayTargets,
   validateBingoCard,
@@ -84,11 +85,11 @@ import {
   type Membership,
   type Winner,
 } from "@/lib/bingo";
-import type { BingoSourceKind, PdfParseProgress } from "@/lib/pdf-parser";
+import { parseBingoImage, type BingoSourceKind, type PdfParseProgress } from "@/lib/pdf-parser";
 import { parseProMaxPackage, type ProMaxImportResult } from "@/lib/promax-package";
 import { authorizationHeaders, supabase } from "@/lib/supabase-client";
 
-type View = "dashboard" | "cards" | "patterns" | "reports" | "memberships";
+type View = "dashboard" | "cards" | "patterns" | "verify" | "reports" | "memberships";
 type Toast = { id: string; tone: "success" | "warning" | "error"; message: string };
 type PatternFilter = "all" | "cartones" | "numeros" | "adicionales" | "sabrositos" | "inhabilitados";
 type CardFilter = "all" | "5x5" | "sabrositos" | "numeros" | "adicionales";
@@ -590,6 +591,153 @@ function GameDuration({ startedAt }: { startedAt?: string | null }) {
     ? Math.max(0, Math.floor((now - new Date(startedAt).getTime()) / 1000))
     : 0;
   return <>{formatDuration(elapsed)}</>;
+}
+
+function CardPhotoReview({
+  called,
+  patterns,
+  gameName,
+}: {
+  called: Set<number>;
+  patterns: BingoPattern[];
+  gameName: string;
+}) {
+  const [card, setCard] = useState<BingoCard | null>(null);
+  const [candidates, setCandidates] = useState<BingoCard[]>([]);
+  const [fileName, setFileName] = useState("");
+  const [imageUrl, setImageUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [message, setMessage] = useState("");
+
+  useEffect(() => () => {
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+  }, [imageUrl]);
+
+  const chooseImage = async (file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setMessage("Selecciona una imagen JPG o PNG del cartón.");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    setProgress("Preparando y limpiando la captura para lectura local…");
+    setCard(null);
+    setCandidates([]);
+    setFileName(file.name);
+    setImageUrl(URL.createObjectURL(file));
+    try {
+      const result = await parseBingoImage(file, (update) => setProgress(`${update.stage} · ${update.percent}%`));
+      if (!result.cards.length) {
+        setMessage(result.warnings.join(" ") || "No se encontró un cartón completo. Prueba con una foto más clara y de frente.");
+        return;
+      }
+      setCandidates(result.cards.map((item) => ({ ...item, status: "active" as const })));
+      const candidate = result.cards
+        .slice()
+        .sort((a, b) => b.grid.filter((value) => value > 0).length - a.grid.filter((value) => value > 0).length)[0];
+      setCard({ ...candidate, status: "active" });
+      setMessage(result.cards.length > 1 ? `Se detectaron ${result.cards.length} tablas; se eligió la de lectura más completa. Verifica que corresponda a la foto.` : "Cartón detectado. Revisa las casillas antes de confirmar el resultado.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "No se pudo leer la captura.");
+    } finally {
+      setBusy(false);
+      setProgress("");
+    }
+  };
+
+  const layout = card ? cardLayoutFor(card) : null;
+  const review = card ? reviewExternalCard(card, called, patterns) : null;
+  const confirmRead = () => {
+    if (!card) return;
+    setCard({ ...card, reviewStatus: "ready", reviewNotes: [] });
+  };
+  const downloadReport = () => {
+    if (!card || !review) return;
+    const resultText = review.needsReview
+      ? "RESULTADO: REQUIERE REVISIÓN MANUAL. No se declara ganador porque hay números no confirmados o errores de validación."
+      : review.winningPatterns.length
+        ? `RESULTADO: GANADOR. Patrón(es) completado(s): ${review.winningPatterns.map((item) => item.name).join(", ")}.`
+        : "RESULTADO: NO GANADOR. El cartón no completa ningún patrón activo con las bolillas registradas.";
+    const closest = review.progress[0];
+    const report = [
+      "BINGO CONTROL PRO · INFORME DE REVISIÓN DE CARTÓN",
+      `Partida: ${gameName}`,
+      `Fecha de revisión: ${new Date().toLocaleString("es-EC")}`,
+      `Imagen: ${fileName}`,
+      `Bolillas sorteadas: ${called.size}`,
+      `Números leídos: ${card.grid.filter((value) => value > 0).join(", ")}`,
+      resultText,
+      closest ? `Patrón más cercano: ${closest.pattern.name} · ${closest.progress.completed}/${closest.progress.total} (${Math.round(closest.progress.progress * 100)}%).` : "No hay patrones activos compatibles con este tipo de cartón.",
+      ...review.validationErrors.map((item) => `Validación: ${item}`),
+      ...review.reviewNotes.map((item) => `OCR: ${item}`),
+      "Este informe compara únicamente las bolillas y patrones guardados en la partida actual.",
+    ].join("\n");
+    const blobUrl = URL.createObjectURL(new Blob([report], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = `revision-carton-${Date.now()}.txt`;
+    link.click();
+    URL.revokeObjectURL(blobUrl);
+  };
+
+  return (
+    <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>
+      <div className="section-heading">
+        <div><span className="eyebrow">VALIDACIÓN INDEPENDIENTE</span><h2>Revisar cartón de otro jugador</h2><p>Sube una foto; la lectura se realiza en este dispositivo y se compara con las bolillas y los patrones activos de la partida.</p></div>
+      </div>
+      <section className="panel photo-review-panel">
+        <div className="panel-heading"><div><span className="eyebrow"><FileCheck2 size={13} /> CONTROL DE BINGO</span><h3>Captura del cartón</h3></div><span className="secure-badge"><ShieldCheck size={14} /> Solo lectura · no altera la partida</span></div>
+        <div className="photo-review-body">
+          <label className={`upload-zone photo-review-upload ${busy ? "processing" : ""}`}>
+            <span className="upload-icon"><UploadCloud size={24} /></span>
+            <span><strong>{busy ? "Analizando la imagen…" : "Sube la captura del cartón"}</strong><p>{busy ? progress : "JPG o PNG · procura que se vean las 25 casillas y que la foto esté de frente."}</p></span>
+            <span className="secondary-button compact">{busy ? <LoaderCircle className="spin" size={16} /> : <UploadCloud size={16} />}{busy ? "Procesando" : "Seleccionar imagen"}</span>
+            <input accept="image/png,image/jpeg" className="visually-hidden" disabled={busy} onChange={(event) => void chooseImage(event.target.files?.[0])} type="file" />
+          </label>
+          {message && <div className={`photo-review-message ${card ? "" : "warning"}`}><AlertTriangle size={16} />{message}</div>}
+          {card && layout && review && (
+            <div className="photo-review-result">
+              <div className="photo-review-image"><img alt="Captura cargada para revisión" src={imageUrl} /><small>{fileName}</small></div>
+              <div className="photo-review-analysis">
+                {candidates.length > 1 && <label className="photo-review-candidate">Cartón detectado<select onChange={(event) => {
+                  const selected = candidates.find((item) => item.id === event.target.value);
+                  if (selected) setCard({ ...selected, status: "active" });
+                }} value={card.id}>{candidates.map((item, index) => <option key={item.id} value={item.id}>Opción {index + 1} · {item.grid.filter((value) => value > 0).length} números legibles</option>)}</select></label>}
+                <div className={`photo-review-verdict ${review.needsReview ? "pending" : review.winningPatterns.length ? "winner" : "not-winner"}`}>
+                  <span className="eyebrow">RESULTADO DE LA REVISIÓN</span>
+                  <strong>{review.needsReview ? "REQUIERE REVISIÓN" : review.winningPatterns.length ? "CARTÓN GANADOR" : "NO ES GANADOR"}</strong>
+                  <p>{review.needsReview ? "No declaramos un resultado hasta confirmar números dudosos o corregir errores." : review.winningPatterns.length ? `Completa ${review.winningPatterns.map((pattern) => pattern.name).join(", ")}.` : "Con las bolillas actuales no se completa ningún patrón activo aplicable."}</p>
+                </div>
+                <div className="photo-review-numbers">
+                  <div><strong>Números reconocidos</strong><small>Puedes corregir una lectura antes de confirmar.</small></div>
+                  <div className={`photo-review-number-grid ${layout.type !== "classic-5x5" ? "sparse" : ""}`} style={layout.type !== "classic-5x5" ? { gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))` } : undefined}>
+                    {layout.cells.map((cell, index) => {
+                      const value = card.grid[index] ?? 0;
+                      const isFree = layout.type === "classic-5x5" && index === 12 && value === 0;
+                      return <input aria-label={`Número de casilla ${index + 1}`} disabled={isFree} key={`${cell.row}-${cell.column}-${index}`} max="75" min="1" onChange={(event) => {
+                        const parsed = Number(event.target.value);
+                        setCard((current) => current ? { ...current, grid: current.grid.map((item, cellIndex) => cellIndex === index ? (event.target.value ? parsed : -1) : item) } : current);
+                      }} placeholder={isFree ? "LIBRE" : "?"} style={layout.type !== "classic-5x5" ? { gridColumn: cell.column + 1, gridRow: cell.row + 1 } : undefined} type="number" value={value > 0 ? value : ""} />;
+                    })}
+                  </div>
+                  {(review.validationErrors.length > 0 || review.reviewNotes.length > 0) && <div className="photo-review-notes">{[...review.validationErrors, ...review.reviewNotes].map((note) => <small key={note}><AlertTriangle size={12} />{note}</small>)}</div>}
+                  {(review.reviewNotes.length > 0 || card.reviewStatus === "needs-review") && <button className="secondary-button" onClick={confirmRead} type="button"><Check size={15} /> Confirmé visualmente los números</button>}
+                </div>
+                <div className="photo-review-summary">
+                  <span><strong>{called.size}</strong> bolillas sorteadas</span>
+                  <span><strong>{patterns.length}</strong> patrones activos</span>
+                  {review.progress[0] && <span><strong>{review.progress[0].progress.completed}/{review.progress[0].progress.total}</strong> · más cercano: {review.progress[0].pattern.name}</span>}
+                </div>
+                <button className="primary-button" disabled={busy} onClick={downloadReport} type="button"><Download size={16} /> Descargar informe de revisión</button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    </motion.div>
+  );
 }
 
 export default function GameConsole() {
@@ -2460,6 +2608,7 @@ export default function GameConsole() {
     { id: "dashboard", label: "Sala de juego", icon: LayoutDashboard },
     { id: "cards", label: "Cartones", icon: Grid3X3 },
     { id: "patterns", label: "Patrones", icon: Sparkles },
+    { id: "verify", label: "Verificar bingo", icon: FileCheck2 },
     { id: "reports", label: "Reportes", icon: FileSpreadsheet },
     ...(state?.access.role === "admin"
       ? [{ id: "memberships" as View, label: "Usuarios", icon: UserRound }]
@@ -3138,6 +3287,8 @@ export default function GameConsole() {
               </div>
             </motion.div>
           )}
+
+          {view === "verify" && <CardPhotoReview called={called} gameName={game.name} patterns={gamePatterns} />}
 
           {view === "memberships" && state.access.role === "admin" && (
             <motion.div animate={{ opacity: 1, y: 0 }} className="view-stack" initial={{ opacity: 0, y: 8 }}>

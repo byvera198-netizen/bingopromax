@@ -668,6 +668,7 @@ test("reconoce el encabezado de páginas escaneadas con formas numéricas", () =
 test("reconoce el encabezado de hojas que combinan Línea y Loco, no páginas comunes", () => {
   const heading = "JUGAMOS TODO AL MISMO TIEMPO HOJAS DE TABLONES YAPA BUM ECHE LINEA LOCO NUMEROS KEKE KEKE LLENA EL LOCO DE 10 NUMEROS";
   assert.equal(isLineLocoTicketSheetHeading(heading, 1404, 992), true);
+  assert.equal(isLineLocoTicketSheetHeading(heading.replace("10 NUMEROS", "10 NAMEROS"), 1404, 992), true);
   assert.equal(isLineLocoTicketSheetHeading(heading, 992, 1404), false);
   assert.equal(isLineLocoTicketSheetHeading("LÍNEA y LOCO", 1404, 992), false);
 });
