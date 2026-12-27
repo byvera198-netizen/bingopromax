@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCardLayout, reviewExternalCard, type BingoCard, type BingoPattern } from "../lib/bingo";
+import { asFull5x5ReviewCard, createCardLayout, reviewExternalCard, type BingoCard, type BingoPattern } from "../lib/bingo";
 
 const pattern: BingoPattern = {
   id: "fila-superior",
@@ -45,4 +45,15 @@ test("una lectura OCR dudosa requiere confirmación y nunca se declara ganadora 
   }), new Set([1, 2, 3, 4, 5]), [pattern]);
   assert.equal(result.needsReview, true);
   assert.deepEqual(result.winningPatterns, []);
+});
+
+test("expande lecturas incompletas a una cuadrícula 5×5 editable conservando posiciones leídas", () => {
+  const sparse = card({ grid: [41, 4, 17, 42, 49, 64, 44, 28, 33, 50], layout: createCardLayout("loco-10") });
+  const expanded = asFull5x5ReviewCard(sparse);
+  assert.equal(expanded.grid.length, 25);
+  assert.equal(expanded.layout?.type, "classic-5x5");
+  assert.equal(expanded.grid[2], 41);
+  assert.equal(expanded.grid[5], 4);
+  assert.equal(expanded.grid[12], 44);
+  assert.equal(expanded.grid[24], -1);
 });

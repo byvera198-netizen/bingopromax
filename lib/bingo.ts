@@ -1405,6 +1405,21 @@ export function reviewExternalCard(
   return { validationErrors, reviewNotes, needsReview, applicablePatterns, winningPatterns, progress };
 }
 
+export function asFull5x5ReviewCard(card: BingoCard): BingoCard {
+  const sourceLayout = cardLayoutFor(card);
+  const grid = Array<number>(25).fill(-1);
+  if (sourceLayout.type === "classic-5x5" && card.grid.length === 25) {
+    for (let index = 0; index < 25; index += 1) grid[index] = card.grid[index] ?? -1;
+  } else {
+    sourceLayout.cells.forEach((cell, index) => {
+      if (cell.row < 0 || cell.column < 0 || cell.row >= 5 || cell.column >= 5) return;
+      const value = cardValueAtLayoutCell(card.grid, sourceLayout, index);
+      if (value !== undefined) grid[cell.row * 5 + cell.column] = value > 0 || value === 0 ? value : -1;
+    });
+  }
+  return { ...card, grid, layout: createCardLayout("classic-5x5") };
+}
+
 export function validateBingoCard(card: Pick<BingoCard, "grid" | "layout">) {
   const errors: string[] = [];
   const layout = cardLayoutFor(card);

@@ -67,6 +67,7 @@ import {
   liveTrackingPatternsForCard,
   manualAdditionalPatternCatalog,
   patternsForCard,
+  asFull5x5ReviewCard,
   reviewExternalCard,
   selectLiveTrackingCards,
   defaultPatternPlayTargets,
@@ -633,11 +634,12 @@ function CardPhotoReview({
         setMessage(result.warnings.join(" ") || "No se encontró un cartón completo. Prueba con una foto más clara y de frente.");
         return;
       }
-      setCandidates(result.cards.map((item) => ({ ...item, status: "active" as const })));
-      const candidate = result.cards
+      const normalizedCandidates = result.cards.map((item) => asFull5x5ReviewCard({ ...item, status: "active" as const }));
+      setCandidates(normalizedCandidates);
+      const candidate = normalizedCandidates
         .slice()
         .sort((a, b) => b.grid.filter((value) => value > 0).length - a.grid.filter((value) => value > 0).length)[0];
-      setCard({ ...candidate, status: "active" });
+      setCard(candidate);
       setMessage(result.cards.length > 1 ? `Se detectaron ${result.cards.length} tablas; se eligió la de lectura más completa. Verifica que corresponda a la foto.` : "Cartón detectado. Revisa las casillas antes de confirmar el resultado.");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "No se pudo leer la captura.");
@@ -647,7 +649,7 @@ function CardPhotoReview({
     }
   };
 
-  const layout = card ? cardLayoutFor(card) : null;
+  const layout = card ? createCardLayout("classic-5x5") : null;
   const review = card ? reviewExternalCard(card, called, patterns) : null;
   const confirmRead = () => {
     if (!card) return;
@@ -659,7 +661,7 @@ function CardPhotoReview({
       ? "RESULTADO: REQUIERE REVISIÓN MANUAL. No se declara ganador porque hay números no confirmados o errores de validación."
       : review.winningPatterns.length
         ? `RESULTADO: GANADOR. Patrón(es) completado(s): ${review.winningPatterns.map((item) => item.name).join(", ")}.`
-        : "RESULTADO: NO GANADOR. El cartón no completa ningún patrón activo con las bolillas registradas.";
+        : "RESULTADO: NO GANADOR. No se formó ningún patrón activo con las bolillas registradas.";
     const closest = review.progress[0];
     const report = [
       "BINGO CONTROL PRO · INFORME DE REVISIÓN DE CARTÓN",
@@ -707,19 +709,19 @@ function CardPhotoReview({
                 }} value={card.id}>{candidates.map((item, index) => <option key={item.id} value={item.id}>Opción {index + 1} · {item.grid.filter((value) => value > 0).length} números legibles</option>)}</select></label>}
                 <div className={`photo-review-verdict ${review.needsReview ? "pending" : review.winningPatterns.length ? "winner" : "not-winner"}`}>
                   <span className="eyebrow">RESULTADO DE LA REVISIÓN</span>
-                  <strong>{review.needsReview ? "REQUIERE REVISIÓN" : review.winningPatterns.length ? "CARTÓN GANADOR" : "NO ES GANADOR"}</strong>
-                  <p>{review.needsReview ? "No declaramos un resultado hasta confirmar números dudosos o corregir errores." : review.winningPatterns.length ? `Completa ${review.winningPatterns.map((pattern) => pattern.name).join(", ")}.` : "Con las bolillas actuales no se completa ningún patrón activo aplicable."}</p>
+                  <strong>{review.needsReview ? "REQUIERE REVISIÓN" : review.winningPatterns.length ? "CARTÓN GANADOR" : "NO SE FORMÓ NINGÚN PATRÓN"}</strong>
+                  <p>{review.needsReview ? "No declaramos un resultado hasta confirmar números dudosos o corregir errores." : review.winningPatterns.length ? `Completa ${review.winningPatterns.map((pattern) => pattern.name).join(", ")}.` : "Con las bolillas actuales no se formó ningún patrón activo aplicable."}</p>
                 </div>
                 <div className="photo-review-numbers">
                   <div><strong>Números reconocidos</strong><small>Puedes corregir una lectura antes de confirmar.</small></div>
-                  <div className={`photo-review-number-grid ${layout.type !== "classic-5x5" ? "sparse" : ""}`} style={layout.type !== "classic-5x5" ? { gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))` } : undefined}>
+                  <div className="photo-review-number-grid">
                     {layout.cells.map((cell, index) => {
                       const value = card.grid[index] ?? 0;
                       const isFree = layout.type === "classic-5x5" && index === 12 && value === 0;
                       return <input aria-label={`Número de casilla ${index + 1}`} disabled={isFree} key={`${cell.row}-${cell.column}-${index}`} max="75" min="1" onChange={(event) => {
                         const parsed = Number(event.target.value);
                         setCard((current) => current ? { ...current, grid: current.grid.map((item, cellIndex) => cellIndex === index ? (event.target.value ? parsed : -1) : item) } : current);
-                      }} placeholder={isFree ? "LIBRE" : "?"} style={layout.type !== "classic-5x5" ? { gridColumn: cell.column + 1, gridRow: cell.row + 1 } : undefined} type="number" value={value > 0 ? value : ""} />;
+                      }} placeholder={isFree ? "LIBRE" : "?"} type="number" value={value > 0 ? value : ""} />;
                     })}
                   </div>
                   {(review.validationErrors.length > 0 || review.reviewNotes.length > 0) && <div className="photo-review-notes">{[...review.validationErrors, ...review.reviewNotes].map((note) => <small key={note}><AlertTriangle size={12} />{note}</small>)}</div>}
